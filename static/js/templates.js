@@ -1,7 +1,7 @@
 // Template editor: code-window buttons (instant/toggle, lead/lag, hotkey, colour) + descriptors.
 import { api } from './api.js';
 import { S, on, emit } from './state.js';
-import { $, esc, toast, errToast, confirmBox } from './ui.js';
+import { $, esc, toast, errToast, confirmBox, colorPick } from './ui.js';
 
 const el = $('#view-templates');
 let list = [], draft = null, dirty = false;
@@ -55,7 +55,7 @@ function editor(inUse) {
       <td class="num"><input type="number" step="0.5" min="0" data-f="lead" value="${x.lead}"></td>
       <td class="num"><input type="number" step="0.5" min="0" data-f="lag" value="${x.lag}"></td>
       <td><input class="hk" maxlength="1" data-f="hotkey" value="${esc(x.hotkey || '')}"></td>
-      <td><input type="color" data-f="color" value="${esc(x.color || '#94a3b8')}"></td>
+      <td>${colorPick('data-f="color"', x.color)}</td>
       <td><select data-f="team_scope"><option value="both" ${x.team_scope !== 'none' ? 'selected' : ''}>A + B</option><option value="none" ${x.team_scope === 'none' ? 'selected' : ''}>Neutral</option></select></td>
       <td><input type="checkbox" data-f="loc" ${x.loc ? 'checked' : ''}></td>
       <td><input type="checkbox" data-f="loc_end" ${x.loc_end ? 'checked' : ''}></td>

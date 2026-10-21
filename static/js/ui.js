@@ -31,14 +31,14 @@ export function debounce(fn, ms) {
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
 }
 
-export function toast(msg, { error = false, action = null, timeout = 2600, color = null } = {}) {
+export function toast(msg, { error = false, action = null, actions = [], timeout = 2600, color = null } = {}) {
   const el = document.createElement('div');
   el.className = 'toast' + (error ? ' error' : '');
   el.innerHTML = (color ? `<span class="sw" style="background:${esc(color)}"></span>` : '') + `<span>${esc(msg)}</span>`;
-  if (action) {
+  for (const a of [action, ...actions].filter(Boolean)) {
     const b = document.createElement('button');
-    b.className = 'small'; b.textContent = action.label;
-    b.onclick = () => { action.run(); el.remove(); };
+    b.className = 'small'; b.textContent = a.label;
+    b.onclick = () => { a.run(); if (!a.keep) el.remove(); };
     el.append(b);
   }
   $('#toasts').append(el);
@@ -74,6 +74,32 @@ export function dialog({ title, body, okLabel = 'Save', onSubmit, extraFoot = ''
   dlg.showModal();
   onOpen?.(dlg);
   return dlg;
+}
+
+/** Small pop-up menu at (x, y): items are {label, onClick, danger?, disabled?, title?} or '-' for a divider.
+ *  Closes on a choice, Esc, a click elsewhere, scrolling or resizing. */
+export function popMenu(x, y, items) {
+  document.querySelector('.pop-menu')?.remove();
+  const m = document.createElement('div');
+  m.className = 'pop-menu';
+  m.innerHTML = items.map((it, i) => (it === '-' ? '<hr>'
+    : `<button type="button" data-i="${i}" class="${it.danger ? 'danger' : ''}" ${it.disabled ? 'disabled' : ''} ${it.title ? `title="${esc(it.title)}"` : ''}>${esc(it.label)}</button>`)).join('');
+  document.body.append(m);
+  m.style.left = `${Math.max(4, Math.min(x, innerWidth - m.offsetWidth - 4))}px`;
+  m.style.top = `${Math.max(4, Math.min(y, innerHeight - m.offsetHeight - 4))}px`;
+  const close = () => {
+    m.remove();
+    removeEventListener('pointerdown', outside, true); removeEventListener('keydown', key, true);
+    removeEventListener('resize', close); removeEventListener('scroll', close, true);
+  };
+  const outside = (e) => { if (!m.contains(e.target)) close(); };
+  const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } };
+  addEventListener('pointerdown', outside, true); addEventListener('keydown', key, true);
+  addEventListener('resize', close); addEventListener('scroll', close, true);
+  m.onclick = (e) => { const b = e.target.closest('button[data-i]'); if (b) { close(); items[+b.dataset.i].onClick?.(); } };
+  m.oncontextmenu = (e) => e.preventDefault();
+  m.querySelector('button:not([disabled])')?.focus();
+  return m;
 }
 
 export function confirmBox(message, okLabel = 'Delete') {
@@ -117,6 +143,58 @@ export function keepScroll(el, render) {
   render();
   boxes().forEach((b, i) => { if (before[i] != null) b.scrollTop = before[i]; });
 }
+
+/** "#0af", "0AF", "#00aaff" or "00aaff" → "#00aaff"; anything else → null. */
+export function normHex(s) {
+  let h = String(s ?? '').trim().replace(/^#/, '').toLowerCase();
+  if (/^[0-9a-f]{3}$/.test(h)) h = h.replace(/./g, (c) => c + c);
+  return /^[0-9a-f]{6}$/.test(h) ? `#${h}` : null;
+}
+
+/**
+ * A colour picker with a HEX box beside it. `attrs` (name, data-f, id…) go on the colour input,
+ * so forms and handlers read it exactly like a plain <input type="color">.
+ */
+export function colorPick(attrs, value) {
+  const v = normHex(value) || '#94a3b8';
+  return `<span class="hexpick"><input type="color" ${attrs} value="${v}"><input class="hex mono" value="${v}" maxlength="7" spellcheck="false" aria-label="HEX colour"></span>`;
+}
+
+/**
+ * Wire a HEX text box: a full 6-digit value applies while typing, a 3-digit one on Enter / leaving the box
+ * (so "#00a" on the way to "#00aaff" doesn't apply early); anything invalid goes back to `current()`.
+ */
+export function hexBox(input, current, apply) {
+  input.addEventListener('input', () => {
+    const t = input.value.trim();
+    input.classList.toggle('bad', !/^#?[0-9a-f]{0,6}$/i.test(t));
+    if (/^#?[0-9a-f]{6}$/i.test(t) && normHex(t) !== current()) apply(normHex(t));
+  });
+  input.addEventListener('change', () => {
+    const v = normHex(input.value);
+    if (v && v !== current()) apply(v);
+    input.value = current();
+    input.classList.remove('bad');
+  });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); input.blur(); } });
+}
+
+// .hexpick (colorPick): the picker fills the HEX box; a HEX sets the picker and fires its input/change
+// events, so code listening to the picker never needs to know about the box.
+document.addEventListener('input', (e) => {
+  const box = e.target.closest?.('.hexpick');
+  if (!box) return;
+  const [pick, hex] = box.querySelectorAll('input');
+  if (e.target === pick) { hex.value = pick.value; hex.classList.remove('bad'); return; }
+  if (hex.dataset.wired) return;
+  hex.dataset.wired = 1;   // first keystroke: wire this box, then let it handle the keystroke too
+  hexBox(hex, () => pick.value, (v) => {
+    pick.value = v;
+    pick.dispatchEvent(new Event('input', { bubbles: true }));
+    pick.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  hex.dispatchEvent(new Event('input'));
+});
 
 export function isTyping(ev) {
   const t = ev.target;

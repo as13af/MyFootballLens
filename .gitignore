@@ -6,6 +6,9 @@ __pycache__/
 # Your match data: database, backups, exports, drawings, proxies (never upload)
 data/
 
+# Your own background-music tracks for exports (see README)
+bgmusic/
+
 # Full-size original logo files stay private; the app only needs static/brand/ and app/assets/watermark.png
 logo/
 
@@ -24,3 +27,7 @@ Thumbs.db
 desktop.ini
 .DS_Store
 .claude/
+
+# Your own background photos and personal player notes (never upload)
+bgphoto/
+LukeVickery.txt

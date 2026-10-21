@@ -29,9 +29,10 @@ def main():
 
     import uvicorn
     from app import db, export
-    from app.main import app
+    from app.main import app, purge_drawing_bin
 
     db.init()
+    purge_drawing_bin()
     if not export.ffmpeg_ok():
         print("WARNING: ffmpeg/ffprobe not found on PATH — clip export and proxies are disabled.")
     port = free_port(args.port)

@@ -3,7 +3,7 @@ import { api } from './api.js';
 import { S } from './state.js';
 import { video } from './player.js';
 import { track } from './jobs.js';
-import { $, esc, dialog, fmtTime, parseTime, toast, errToast, confirmBox, debounce } from './ui.js';
+import { $, esc, dialog, fmtTime, parseTime, toast, errToast, confirmBox, debounce, colorPick } from './ui.js';
 
 const POS = new Set(['GK', 'CB', 'LB', 'RB', 'LWB', 'RWB', 'WB', 'DM', 'CDM', 'CM', 'AM', 'CAM', 'LM', 'RM', 'LW', 'RW', 'ST', 'CF', 'SS', 'DF', 'MF', 'FW']);
 
@@ -23,6 +23,37 @@ function parseRoster(text, team, existing) {
   });
 }
 
+const score = (v) => (String(v).trim() === '' ? null : +v);
+
+// ---------- lineup import: the scouting program's *_lineup.json ----------
+const LINEUP_POS = { G: 'GK', D: 'DF', M: 'MF', F: 'FW' };
+
+/** {match: {date, competition, home_team, away_team, home_score, away_score}, home/away: {team_name, formation,
+ *  starting_xi, substitutes}} -> the dialog's fields. Starters first, then substitutes (they may come on). */
+function parseLineup(j) {
+  const side = (t) => {
+    if (!t || !Array.isArray(t.starting_xi)) throw new Error('This is not a lineup file (no starting XI found)');
+    const line = (pl) => [pl.shirt_number ?? '', String(pl.name || pl.short_name || '').trim(), LINEUP_POS[pl.position] || ''].join(' ').trim();
+    const subs = Array.isArray(t.substitutes) ? t.substitutes : [];
+    return { name: t.team_name || '', formation: t.formation || '', xi: t.starting_xi.length, subs: subs.length,
+      roster: [...t.starting_xi, ...subs].map(line).filter(Boolean).join('\n') };
+  };
+  const m = j.match || {};
+  return { home: side(j.home), away: side(j.away), date: m.date || '', competition: m.competition || '',
+    score_a: m.home_score ?? '', score_b: m.away_score ?? '' };
+}
+
+const autoTitle = (a, b) => `${(a || '').trim() || 'Team A'} Vs ${(b || '').trim() || 'Team B'}`;
+
+/** "Persib Vs Dewa United (home)" -> ['Persib', 'Dewa United']; null until both sides of a "vs" / "v" are typed. */
+function teamsFromTitle(title) {
+  const m = title.match(/^(.+?)\s+v(?:s|\.)?\.?\s+(.+)$/i);
+  if (!m) return null;
+  const trim = (s) => s.replace(/\s*[([].*$/, '').replace(/\s+[-–—|]\s.*$/, '').replace(/,.*$/, '').trim();
+  const teams = [trim(m[1]), trim(m[2])];
+  return teams[0] && teams[1] ? teams : null;
+}
+
 export async function openMatchDialog({ isNew = false, onSaved }) {
   const m = isNew ? { title: '', team_a: 'Team A', team_b: 'Team B', color_a: '#3b82f6', color_b: '#ef4444', a_right_h1: 1, half1_start: 0, players: [] } : S.match;
   const templates = await api.get('/api/templates').catch(() => []);
@@ -32,12 +63,19 @@ export async function openMatchDialog({ isNew = false, onSaved }) {
     wide: true,
     extraFoot: isNew ? '' : '<button type="button" class="ghost danger" id="mDelete">Delete match</button>',
     body: `<div class="form-grid">
-      <label class="full">Title<input name="title" value="${esc(m.title)}" placeholder="e.g. U17 vs Rivals FC (home)" required></label>
+      <label class="full">Import lineup <span class="muted small">(optional · the scouting program's <span class="mono">…_lineup.json</span>: fills in the teams, date, score and both rosters with starters and substitutes)</span>
+        <input type="file" name="lineup" accept=".json,application/json"></label>
+      <div class="full note-box" id="mLineup" hidden></div>
+      <label class="full">Title<input name="title" value="${esc(m.title)}" placeholder="e.g. Persib Vs Dewa United (fills in Team A and Team B)"></label>
       <label>Date<input type="date" name="date" value="${esc(m.date || '')}"></label>
       <label>Competition<input name="competition" value="${esc(m.competition || '')}"></label>
+      <label>Round / stage<input name="stage" value="${esc(m.stage || '')}" placeholder="e.g. Matchday 12, Semi-final"></label>
       <label>Tagging template<select name="template_id">${templates.map((t) => `<option value="${t.id}" ${t.id === m.template_id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></label>
-      <label>Team A<span class="team-row"><input type="text" name="team_a" value="${esc(m.team_a)}"><input type="color" name="color_a" value="${esc(m.color_a)}"></span></label>
-      <label>Team B<span class="team-row"><input type="text" name="team_b" value="${esc(m.team_b)}"><input type="color" name="color_b" value="${esc(m.color_b)}"></span></label>
+      <label>Team A<span class="team-row"><input type="text" name="team_a" value="${esc(m.team_a)}">${colorPick('name="color_a"', m.color_a)}</span></label>
+      <label>Team B<span class="team-row"><input type="text" name="team_b" value="${esc(m.team_b)}">${colorPick('name="color_b"', m.color_b)}</span></label>
+      <label>Final score<span class="row score-row">
+        <input type="number" name="score_a" min="0" max="99" value="${m.score_a ?? ''}" placeholder="A">
+        <span class="muted">–</span><input type="number" name="score_b" min="0" max="99" value="${m.score_b ?? ''}" placeholder="B"></span></label>
       <label class="full">Match video file
         <span class="row"><input name="video_path" value="${esc(m.video_path || '')}" placeholder="C:\\Videos\\match.mp4" style="flex:1">
         <button type="button" id="mBrowse">Browse…</button></span></label>
@@ -54,7 +92,8 @@ export async function openMatchDialog({ isNew = false, onSaved }) {
       const fd = new FormData(form);
       const h1 = parseTime(fd.get('half1_start')), h2 = parseTime(fd.get('half2_start'));
       const body = {
-        title: fd.get('title').trim(), date: fd.get('date'), competition: fd.get('competition'),
+        title: fd.get('title').trim() || autoTitle(fd.get('team_a'), fd.get('team_b')), date: fd.get('date'), competition: fd.get('competition'), stage: fd.get('stage').trim(),
+        score_a: score(fd.get('score_a')), score_b: score(fd.get('score_b')),
         template_id: +fd.get('template_id') || null,
         team_a: fd.get('team_a').trim() || 'Team A', team_b: fd.get('team_b').trim() || 'Team B',
         color_a: fd.get('color_a'), color_b: fd.get('color_b'),
@@ -69,6 +108,43 @@ export async function openMatchDialog({ isNew = false, onSaved }) {
       onSaved?.(saved.id, { videoChanged });
     },
   });
+
+  // Typing "A Vs B" in the title fills Team A / Team B. A team field stops following once the user edits it
+  // (clearing it resumes); it follows from the start if it is empty, the default, or already matches the title.
+  const titleIn = dlg.querySelector('[name=title]');
+  const teamIns = ['team_a', 'team_b'].map((n) => dlg.querySelector(`[name=${n}]`));
+  const parsed = teamsFromTitle(titleIn.value);
+  const follow = teamIns.map((el, i) => { const v = el.value.trim(); return !v || v === ['Team A', 'Team B'][i] || v === parsed?.[i]; });
+  titleIn.addEventListener('input', () => {
+    const teams = teamsFromTitle(titleIn.value);
+    if (teams) teamIns.forEach((el, i) => { if (follow[i]) el.value = teams[i]; });
+  });
+  teamIns.forEach((el, i) => el.addEventListener('input', () => { follow[i] = !el.value.trim(); }));
+
+  // Lineup file: fill the form (nothing is saved until Create / Save). Home = Team A, away = Team B.
+  const lineupIn = dlg.querySelector('[name=lineup]');
+  lineupIn.onchange = async () => {
+    const f = lineupIn.files[0];
+    if (!f) return;
+    const box = $('#mLineup');
+    try {
+      const L = parseLineup(JSON.parse(await f.text()));
+      const set = (n, v) => { dlg.querySelector(`[name=${n}]`).value = v; };
+      set('title', autoTitle(L.home.name, L.away.name));
+      set('team_a', L.home.name || 'Team A'); set('team_b', L.away.name || 'Team B');
+      set('date', L.date); set('competition', L.competition);
+      set('score_a', L.score_a); set('score_b', L.score_b);
+      set('roster_a', L.home.roster); set('roster_b', L.away.roster);
+      follow.fill(false);
+      const t = (x) => `<b>${esc(x.name)}</b>${x.formation ? ` ${esc(x.formation)}` : ''} · ${x.xi} starters + ${x.subs} subs`;
+      box.className = 'full note-box';
+      box.innerHTML = `Lineup imported: ${t(L.home)} (Team A) · ${t(L.away)} (Team B). Check the fields below${isNew ? ', then Create match' : ', then Save'}.`;
+    } catch (e) {
+      box.className = 'full note-box warn';
+      box.textContent = e instanceof SyntaxError ? 'That file is not valid JSON' : e.message;
+    }
+    box.hidden = false;
+  };
 
   const pathInput = dlg.querySelector('[name=video_path]');
   const probe = debounce(async () => {

@@ -97,6 +97,8 @@ def render(match, tags, players, stats) -> str:
     A, B = e(match["team_a"]), e(match["team_b"])
     pl = {p["id"]: p for p in players}
     sc = stats["score"]
+    if match.get("score_a") is not None and match.get("score_b") is not None:   # the typed final score beats tagged goals
+        sc = {"A": match["score_a"], "B": match["score_b"]}
 
     def tm(k):
         return {"A": A, "B": B}.get(k, "—")
@@ -147,7 +149,7 @@ def render(match, tags, players, stats) -> str:
 <title>{e(match['title'])} — Match report</title><link rel="stylesheet" href="/static/report.css"></head>
 <body><svg width="0" height="0" style="position:absolute"><defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5"
 markerWidth="4" markerHeight="4" orient="auto"><path d="M0 0 L10 5 L0 10z" fill="#666"/></marker></defs></svg>
-<header><div><h1>{e(match['title'])}</h1><p class="muted">{e(match.get('competition') or '')} {e(match.get('date') or '')}</p></div>
+<header><div><h1>{e(match['title'])}</h1><p class="muted">{e(' · '.join(x for x in (match.get('competition'), match.get('stage'), match.get('date')) if x))}</p></div>
 <button onclick="print()" class="noprint">Print / Save PDF</button></header>
 <section class="score"><div class="team" style="border-color:{colors['A']}">{A}</div>
 <div class="big">{sc['A']} – {sc['B']}</div><div class="team" style="border-color:{colors['B']}">{B}</div></section>

@@ -12,12 +12,12 @@ import './taglist.js';
 import * as moments from './moments.js';
 import { loadPlaylists } from './playlists.js';
 import * as draw from './telestration.js';
-import './drawings.js';
+import { drawingsOpen, pickedCount, selectAllDrawings, deletePicked, deleteAllDrawings } from './drawings.js';
 import './stats.js';
 import { liveNow, toggleClock } from './liveclock.js';
 import './templates.js';
 import { openMatchDialog } from './match.js';
-import { systemInfo, reveal } from './jobs.js';
+import { systemInfo, reveal, exportsDialog } from './jobs.js';
 import { showSplash, hideSplash, splashOpen } from './splash.js';
 import { $, $$, esc, toast, errToast, dialog, confirmBox, fmtTime, isTyping } from './ui.js';
 
@@ -177,9 +177,32 @@ window.addEventListener('keydown', (e) => {
     else if (e.code === 'Backquote') { e.preventDefault(); draw.exit(); }
     else if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') { e.preventDefault(); draw.undo(); }
     else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); draw.deleteSelected(); }
+    else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+      // Step past the frozen frame to set live shapes' keyframes; Space previews the freeze and what follows.
+      if (e.code === 'Comma' || e.code === 'Period') { e.preventDefault(); frame(e.code === 'Comma' ? -1 : 1); }
+      else if (e.code === 'Space') { e.preventDefault(); draw.togglePreview(); }
+      else if (e.code === 'KeyK') { e.preventDefault(); draw.toggleKey(); }
+      else if (draw.keying() && (e.code === 'ArrowLeft' || e.code === 'ArrowRight')) { e.preventDefault(); draw.stepKey(e.code === 'ArrowLeft' ? -1 : 1); }
+    }
     return;
   }
+  // Outside draw mode, Ctrl+Z brings back the last bulk drawing delete (draw mode's Ctrl+Z undoes shape edits).
+  if (v === 'tag' && (e.ctrlKey || e.metaKey) && !e.shiftKey && e.code === 'KeyZ') {
+    if (draw.undoDelete()) e.preventDefault();
+    return;
+  }
+  // Drawings tab: Ctrl+A ticks every drawing; Del / Backspace deletes the ticked ones (instead of the selected tag).
+  if (drawingsOpen()) {
+    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyA') { e.preventDefault(); selectAllDrawings(); return; }
+    if ((e.key === 'Delete' || e.key === 'Backspace') && pickedCount()) { e.preventDefault(); deletePicked(); return; }
+  }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
+  // A step-by-step drawing is waiting: → / ← show the next / previous part (Space still resumes the video).
+  if (draw.revealing() && (e.code === 'ArrowRight' || e.code === 'ArrowLeft')) {
+    e.preventDefault();
+    if (e.code === 'ArrowRight') draw.revealNext(); else draw.revealPrev();
+    return;
+  }
   const tagView = v === 'tag';
   switch (e.code) {
     case 'Space': e.preventDefault(); tagView ? togglePlay() : toggleClock(); return;
@@ -191,7 +214,7 @@ window.addEventListener('keydown', (e) => {
     case 'Backquote': if (tagView) { e.preventDefault(); draw.toggle(); } return;
     case 'Enter': {
       const t = selectedTag();
-      if (tagView && t && t.end != null && !isUnsyncedLive(t)) { e.preventDefault(); playRange(t.start, t.end); }
+      if (tagView && t && t.end != null && !isUnsyncedLive(t)) { e.preventDefault(); playRange(t.start, t.end, t.id); }
       return;
     }
     case 'Delete': case 'Backspace':
@@ -274,11 +297,13 @@ $('.menu-items').onclick = async (e) => {
   const act = e.target.closest('[data-act]')?.dataset.act;
   if (!act) return;
   if (act === 'exports') { reveal(null); return; }
+  if (act === 'exports-panel') { exportsDialog().catch(errToast); return; }
   if (!S.match) { toast('Create a match first', { error: true }); return; }
   if (act === 'xml-export') location.href = `/api/matches/${S.match.id}/export.xml`;
   if (act === 'csv') location.href = `/api/matches/${S.match.id}/export.csv`;
   if (act === 'xml-import') $('#xmlFile').click();
   if (act === 'paste') moments.openPasteDialog();
+  if (act === 'del-drawings') deleteAllDrawings();
 };
 $('#xmlFile').onchange = async (e) => {
   const f = e.target.files[0];
@@ -303,9 +328,10 @@ $('#btnHelp').onclick = () => dialog({
       Toggle buttons (⟲) run until pressed again.<br>
       <b>4.</b> The new tag is selected: press 0–9 for descriptors, click a player, click the pitch for location.<br>
       <b>5.</b> Timeline: drag clip edges to trim, drag a clip to move it, double-click to play, Ctrl+wheel to zoom.<br>
-      <b>6.</b> Press <kbd>\`</kbd> to draw on the frame; saved drawings freeze playback and appear in exports.<br>
+      <b>6.</b> Press <kbd>\`</kbd> to draw on the frame; saved drawings freeze playback and appear in exports.
+      Tick <b>Live</b> on a shape (Animation panel) to keep it moving after the freeze: step with <kbd>,</kbd> <kbd>.</kbd> and move it to add keyframes (<kbd>K</kbd> key, <kbd>Space</kbd> preview).<br>
       <b>6b.</b> Wrote notes with video times, like “LV presses well (17:38)”? <b>Data ▾ → Paste timestamps…</b> makes a clip of each line;
-      step through them in the <b>Moments</b> tab with <kbd>N</kbd> and draw.<br>
+      play each clip in the <b>Moments</b> tab with <kbd>N</kbd>; double-click one to pause on the exact moment and draw.<br>
       <b>7.</b> Build playlists, then <b>Export MP4</b>. Stats and the printable report update live.<br>
       <b>Live tab:</b> tag with a clock during the match, then sync the tags to the video afterwards.
     </div></div>`,

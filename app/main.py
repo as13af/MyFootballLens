@@ -1,8 +1,8 @@
 """FastAPI backend: JSON API + video streaming + static UI. Bound to 127.0.0.1 only."""
 import csv
 import io
+import json
 import mimetypes
-import shutil
 import subprocess
 import sys
 import time
@@ -56,7 +56,14 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.get("/api/info")
 def info():
     ok = export.ffmpeg_ok()
-    return {"ffmpeg": ok, "encoder": export.encoder() if ok else None, "data_dir": str(db.DATA)}
+    return {"ffmpeg": ok, "data_dir": str(db.DATA),
+            "encoders": {"h264": export.encoder("h264"), "hevc": export.encoder("hevc")} if ok else None,
+            "presets": export.PRESETS, "levels": list(export.LEVELS), "still_factor": export.STILL_FACTOR}
+
+
+@app.get("/api/music")
+def music():
+    return {"tracks": export.music_tracks()}
 
 
 PICKER = r"""
@@ -96,7 +103,18 @@ def reveal(body: dict = Body(...)):
 
 # ---------------- matches ----------------
 MATCH_FIELDS = ("title", "date", "competition", "video_path", "proxy_path", "template_id", "team_a", "team_b",
-                "color_a", "color_b", "half1_start", "half2_start", "a_right_h1", "notes")
+                "color_a", "color_b", "half1_start", "half2_start", "a_right_h1", "notes", "stage", "score_a", "score_b")
+
+
+def _match_data(body: dict) -> dict:
+    data = {k: body[k] for k in MATCH_FIELDS if k in body}
+    for k in ("score_a", "score_b"):   # goals 0-99, anything else = not given
+        if k in data:
+            try:
+                data[k] = max(0, min(99, int(data[k])))
+            except (TypeError, ValueError):
+                data[k] = None
+    return data
 
 
 @app.get("/api/matches")
@@ -109,7 +127,7 @@ def list_matches():
 
 @app.post("/api/matches")
 def create_match(body: dict = Body(...)):
-    data = {k: body[k] for k in MATCH_FIELDS if k in body}
+    data = _match_data(body)
     data.setdefault("title", "New match")
     with db.conn() as c:
         if not data.get("template_id"):
@@ -134,7 +152,7 @@ def get_match(mid: int):
 
 @app.patch("/api/matches/{mid}")
 def update_match(mid: int, body: dict = Body(...)):
-    data = {k: body[k] for k in MATCH_FIELDS if k in body}
+    data = _match_data(body)
     if "video_path" in data and data["video_path"] and not Path(data["video_path"]).is_file():
         raise HTTPException(400, "Video file not found at that path")
     with db.conn() as c:
@@ -148,12 +166,28 @@ def update_match(mid: int, body: dict = Body(...)):
 def delete_match(mid: int):
     with db.conn() as c:
         for did, p in c.execute("SELECT id, png_path FROM drawings WHERE match_id=?", (mid,)).fetchall():
-            if p:
-                Path(p).unlink(missing_ok=True)
-            _thumb(did).unlink(missing_ok=True)
-            shutil.rmtree(export.anim_dir(did), ignore_errors=True)
+            _remove_drawing_files(did, p)
+        pids = [r[0] for r in c.execute("SELECT id FROM playlists WHERE match_id=?", (mid,))]
+        players = [r[0] for r in c.execute("SELECT id FROM players WHERE match_id=?", (mid,))]
         c.execute("DELETE FROM matches WHERE id=?", (mid,))
+    for pid in pids:
+        _remove_playlist_files(pid)
+    for pid in players:
+        _remove_player_files(pid)
     return {"ok": True}
+
+
+def _player_id(c, mid, v):
+    """A player id from a request body: None, or a player of match `mid`."""
+    if v in (None, "", 0):
+        return None
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Bad player id")
+    if not c.execute("SELECT 1 FROM players WHERE id=? AND match_id=?", (v, mid)).fetchone():
+        raise HTTPException(400, "That player isn't in this match")
+    return v
 
 
 @app.put("/api/matches/{mid}/players")
@@ -162,9 +196,9 @@ def save_players(mid: int, body: dict = Body(...)):
     with db.conn() as c:
         _match(c, mid)
         keep = {p["id"] for p in incoming if p.get("id")}
-        for (pid,) in c.execute("SELECT id FROM players WHERE match_id=?", (mid,)).fetchall():
-            if pid not in keep:
-                c.execute("DELETE FROM players WHERE id=?", (pid,))
+        gone = [pid for (pid,) in c.execute("SELECT id FROM players WHERE match_id=?", (mid,)).fetchall() if pid not in keep]
+        for pid in gone:
+            c.execute("DELETE FROM players WHERE id=?", (pid,))
         for p in incoming:
             vals = (p.get("team", "A"), str(p.get("number") or ""), p.get("name") or "", p.get("position") or "")
             if p.get("id"):
@@ -172,6 +206,21 @@ def save_players(mid: int, body: dict = Body(...)):
                           (*vals, p["id"], mid))
             else:
                 c.execute("INSERT INTO players(match_id, team, number, name, position) VALUES (?,?,?,?,?)", (mid, *vals))
+    for pid in gone:
+        _remove_player_files(pid)
+    return get_match(mid)["players"]
+
+
+@app.post("/api/matches/{mid}/players")
+def add_player(mid: int, body: dict = Body(...)):
+    """One new player (e.g. from the Paste timestamps dialog); returns the match's players."""
+    if body.get("team") not in ("A", "B") or not str(body.get("name") or "").strip():
+        raise HTTPException(400, "A new player needs a team and a name")
+    with db.conn() as c:
+        _match(c, mid)
+        c.execute("INSERT INTO players(match_id, team, number, name, position) VALUES (?,?,?,?,?)",
+                  (mid, body["team"], str(body.get("number") or "").strip(), str(body["name"]).strip(),
+                   str(body.get("position") or "").strip()))
     return get_match(mid)["players"]
 
 
@@ -304,7 +353,7 @@ def _thumb(did) -> Path:
 
 
 def _drawing_out(c, did):
-    d = db.one(c.execute("SELECT id, match_id, t, hold, shapes FROM drawings WHERE id=?", (did,)))
+    d = db.one(c.execute("SELECT id, match_id, t, hold, shapes, reveal, end_t, player_id FROM drawings WHERE id=?", (did,)))
     if d:
         d["has_thumb"] = _thumb(did).exists()
     return d
@@ -320,10 +369,24 @@ def _save_drawing_files(c, did, body):
         export.save_image(body["thumb"], _thumb(did), "image/jpeg")
 
 
+LIVE_MAX = 60  # seconds a live shape may stay on the playing video after the freeze
+
+
+def _end_t(t, v):
+    """When the drawing's last live shape is gone (None = no live shapes)."""
+    if v is None:
+        return None
+    v = float(v)
+    if not (t < v <= t + LIVE_MAX + 1e-6):
+        raise HTTPException(400, f"Live shapes stay between 0 and {LIVE_MAX} seconds after the freeze")
+    return v
+
+
 @app.get("/api/matches/{mid}/drawings")
 def list_drawings(mid: int):
     with db.conn() as c:
-        out = db.rows(c.execute("SELECT id, match_id, t, hold, shapes FROM drawings WHERE match_id=? ORDER BY t", (mid,)))
+        out = db.rows(c.execute("SELECT id, match_id, t, hold, shapes, reveal, end_t, player_id FROM drawings "
+                                "WHERE match_id=? AND deleted_at IS NULL ORDER BY t", (mid,)))
     for d in out:
         d["has_thumb"] = _thumb(d["id"]).exists()
     return out
@@ -333,8 +396,11 @@ def list_drawings(mid: int):
 def create_drawing(mid: int, body: dict = Body(...)):
     with db.conn() as c:
         _match(c, mid)
-        did = c.execute("INSERT INTO drawings(match_id, t, hold, shapes) VALUES (?,?,?,?)",
-                        (mid, float(body["t"]), float(body.get("hold") or 3), body.get("shapes") or "[]")).lastrowid
+        t = float(body["t"])
+        did = c.execute("INSERT INTO drawings(match_id, t, hold, shapes, reveal, end_t, player_id) VALUES (?,?,?,?,?,?,?)",
+                        (mid, t, float(body.get("hold") or 3), body.get("shapes") or "[]",
+                         1 if body.get("reveal") else 0, _end_t(t, body.get("end_t")),
+                         _player_id(c, mid, body.get("player_id")))).lastrowid
         _save_drawing_files(c, did, body)
         return _drawing_out(c, did)
 
@@ -353,17 +419,26 @@ def update_drawing(did: int, body: dict = Body(...)):
         d = db.one(c.execute("SELECT * FROM drawings WHERE id=?", (did,)))
         if not d:
             raise HTTPException(404, "Drawing not found")
-        c.execute("UPDATE drawings SET t=?, hold=?, shapes=? WHERE id=?",
-                  (float(body.get("t", d["t"])), float(body.get("hold", d["hold"])), body.get("shapes", d["shapes"]), did))
+        t = float(body.get("t", d["t"]))
+        end_t = _end_t(t, body["end_t"]) if "end_t" in body else d["end_t"]
+        c.execute("UPDATE drawings SET t=?, hold=?, shapes=?, reveal=?, end_t=? WHERE id=?",
+                  (t, float(body.get("hold", d["hold"])), body.get("shapes", d["shapes"]),
+                   (1 if body["reveal"] else 0) if "reveal" in body else d["reveal"], end_t, did))
+        if "player_id" in body:
+            c.execute("UPDATE drawings SET player_id=? WHERE id=?", (_player_id(c, d["match_id"], body["player_id"]), did))
         if "shapes" in body:  # old animation frames no longer match; the client uploads new ones if it animates
-            shutil.rmtree(export.anim_dir(did), ignore_errors=True)
+            export.remove_anims(did)
         _save_drawing_files(c, did, body)
         return _drawing_out(c, did)
 
 
 @app.post("/api/drawings/{did}/frames")
-async def save_drawing_frames(did: int, request: Request, fps: int, intro: int, loop: int, sizes: str):
-    """Animated drawing for exports: the body is `intro` + `loop` PNGs back to back, split by `sizes`."""
+async def save_drawing_frames(did: int, request: Request, fps: int, intro: int, loop: int, sizes: str,
+                              kind: str = "freeze"):
+    """Animated drawing for exports: the body is `intro` + `loop` PNGs back to back, split by `sizes`.
+    kind "freeze" = the freeze-frame; "live" = the live shapes over the playing video after it."""
+    if kind not in export.ANIM_KINDS:
+        raise HTTPException(400, "Unknown animation kind")
     with db.conn() as c:
         if not c.execute("SELECT 1 FROM drawings WHERE id=?", (did,)).fetchone():
             raise HTTPException(404, "Drawing not found")
@@ -375,30 +450,147 @@ async def save_drawing_frames(did: int, request: Request, fps: int, intro: int, 
     if not (1 <= fps <= 60 and intro >= 0 and loop >= 1 and len(lens) == intro + loop and sum(lens) == len(data)):
         raise HTTPException(400, "Frame data doesn't match its description")
     try:
-        export.save_anim(did, data, lens, fps, intro)
+        export.save_anim(did, data, lens, fps, intro, kind)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"ok": True}
+
+
+def _remove_drawing_files(did, png_path):
+    """The overlay PNG, list thumbnail and animation frames a drawing leaves on disk."""
+    if png_path:
+        Path(png_path).unlink(missing_ok=True)
+    _thumb(did).unlink(missing_ok=True)
+    export.remove_anims(did)
 
 
 @app.delete("/api/drawings/{did}")
 def delete_drawing(did: int):
     with db.conn() as c:
         d = db.one(c.execute("SELECT png_path FROM drawings WHERE id=?", (did,)))
-        if d and d["png_path"]:
-            Path(d["png_path"]).unlink(missing_ok=True)
-        _thumb(did).unlink(missing_ok=True)
-        shutil.rmtree(export.anim_dir(did), ignore_errors=True)
+        _remove_drawing_files(did, d and d["png_path"])
         c.execute("DELETE FROM drawings WHERE id=?", (did,))
     return {"ok": True}
 
 
+# Bulk deletes go to a per-match "Recently deleted" bin (deleted_at set) instead of being removed outright.
+# Bin endpoints only touch ids that belong to the match, so a stray id from another match is ignored.
+BIN_DAYS = 7  # binned drawings are removed for good after this long (checked at startup)
+
+
+def _bin_ids(c, mid, body, binned):
+    ids = body.get("ids")
+    if not isinstance(ids, list) or not all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
+        raise HTTPException(400, "ids must be a list of drawing ids")
+    _match(c, mid)
+    if not ids:
+        return []
+    state = "IS NOT NULL" if binned else "IS NULL"
+    return c.execute(f"SELECT id, png_path FROM drawings WHERE match_id=? AND deleted_at {state} "
+                     f"AND id IN ({','.join('?' * len(ids))})", (mid, *ids)).fetchall()
+
+
+def _purge(c, found):
+    """Delete the rows now; returns a callback that removes their files — run it after the commit,
+    so a failed delete never leaves rows without their files."""
+    c.executemany("DELETE FROM drawings WHERE id=?", [(did,) for did, _ in found])
+    return lambda: [_remove_drawing_files(did, p) for did, p in found]
+
+
+@app.post("/api/matches/{mid}/drawings/delete")
+def delete_drawings(mid: int, body: dict = Body(...)):
+    """Move drawings to the bin, in one transaction."""
+    with db.conn() as c:
+        found = _bin_ids(c, mid, body, binned=False)
+        now = time.time()   # one stamp per batch, so the bin lists a batch in video order
+        c.executemany("UPDATE drawings SET deleted_at=? WHERE id=?", [(now, did) for did, _ in found])
+    return {"deleted": [did for did, _ in found]}
+
+
+@app.get("/api/matches/{mid}/drawings/bin")
+def drawing_bin(mid: int):
+    with db.conn() as c:
+        _match(c, mid)
+        out = db.rows(c.execute("SELECT id, match_id, t, hold, shapes, reveal, end_t, player_id, deleted_at FROM drawings "
+                                "WHERE match_id=? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC, t", (mid,)))
+    for d in out:
+        d["has_thumb"] = _thumb(d["id"]).exists()
+        d["purge_at"] = d["deleted_at"] + BIN_DAYS * 86400
+    return out
+
+
+@app.post("/api/matches/{mid}/drawings/restore")
+def restore_drawings(mid: int, body: dict = Body(...)):
+    """Take drawings out of the bin; returns them as the drawings list has them."""
+    with db.conn() as c:
+        found = _bin_ids(c, mid, body, binned=True)
+        c.executemany("UPDATE drawings SET deleted_at=NULL WHERE id=?", [(did,) for did, _ in found])
+        return [_drawing_out(c, did) for did, _ in found]
+
+
+@app.post("/api/matches/{mid}/drawings/purge")
+def purge_drawings(mid: int, body: dict = Body(...)):
+    """Permanently delete binned drawings (only binned ones; live drawings are never touched here)."""
+    with db.conn() as c:
+        found = _bin_ids(c, mid, body, binned=True)
+        remove_files = _purge(c, found)
+    remove_files()
+    return {"purged": [did for did, _ in found]}
+
+
+def purge_drawing_bin():
+    """At startup: drop drawings that have sat in the bin longer than BIN_DAYS."""
+    with db.conn() as c:
+        found = c.execute("SELECT id, png_path FROM drawings WHERE deleted_at < ?",
+                          (time.time() - BIN_DAYS * 86400,)).fetchall()
+        remove_files = _purge(c, found)
+    remove_files()
+
+
 # ---------------- playlists ----------------
+VERDICTS = ("+", "-")
+THEMES = ("ip", "oop", "at", "dt", "sp")   # in/out of possession, attacking/defensive transition, set piece
+REVIEW_FIELDS = ("subtitle", "position", "minutes", "rating", "summary", "strengths", "improve")
+CARD_FIELDS = ("label", "headline", "body", "dur")   # story card text and its seconds on screen
+CARD_MIN_S, CARD_MAX_S = 2.0, 30.0
+
+
+def _json(v) -> dict:
+    try:
+        return json.loads(v or "{}")
+    except ValueError:
+        return {}
+
+
+def _shares(p) -> tuple[bool, bool]:
+    """Does playlist row `p` use its player's review / player card (with photo)? A player's playlist does,
+    unless it has its own (playlists set up before they belonged to a player keep theirs)."""
+    if not p.get("player_id"):
+        return False, False
+    return not p.get("review"), not p.get("player_card") and not _photo(p["id"])
+
+
+def _set_profile(c, player_id, col, value):
+    c.execute("INSERT OR IGNORE INTO player_profiles(player_id) VALUES (?)", (player_id,))
+    c.execute(f"UPDATE player_profiles SET {col}=? WHERE player_id=?", (value, player_id))
+
+
 def _playlists(c, mid):
-    pls = db.rows(c.execute("SELECT * FROM playlists WHERE match_id=? ORDER BY id", (mid,)))
+    pls = db.rows(c.execute("SELECT * FROM playlists WHERE match_id=? ORDER BY sort, id", (mid,)))
+    profiles = {r["player_id"]: r for r in db.rows(c.execute(
+        "SELECT f.* FROM player_profiles f JOIN players p ON p.id=f.player_id WHERE p.match_id=?", (mid,)))}
     for p in pls:
-        p["items"] = db.rows(c.execute(
-            "SELECT tag_id, note FROM playlist_items WHERE playlist_id=? ORDER BY pos", (p["id"],)))
+        p["review_shared"], p["card_shared"] = _shares(p)
+        prof = profiles.get(p["player_id"]) or {}
+        p["review"] = _json(prof.get("review") if p["review_shared"] else p.get("review"))
+        p["player_card"] = _json(prof.get("player_card") if p["card_shared"] else p.get("player_card"))
+        ph = _player_photo(p["player_id"]) if p["card_shared"] else _photo(p["id"])
+        p["photo"] = int(ph.stat().st_mtime) if ph else 0   # 0 = none; else a version for cache busting
+        clips = db.rows(c.execute(
+            "SELECT pos, tag_id, note, verdict, theme, better FROM playlist_items WHERE playlist_id=?", (p["id"],)))
+        cards = [{"pos": r["pos"], "card": {k: r[k] for k in CARD_FIELDS}} for r in db.rows(c.execute(
+            "SELECT pos, label, headline, body, dur FROM playlist_cards WHERE playlist_id=?", (p["id"],)))]
+        p["items"] = [{k: v for k, v in it.items() if k != "pos"} for it in sorted(clips + cards, key=lambda r: r["pos"])]
     return pls
 
 
@@ -408,18 +600,125 @@ def list_playlists(mid: int):
         return _playlists(c, mid)
 
 
+def _card_dur(v) -> float:
+    try:
+        return max(CARD_MIN_S, min(CARD_MAX_S, float(v)))
+    except (TypeError, ValueError):
+        return 6.0
+
+
 def _save_items(c, pid, items):
+    """Clips and story cards ({"card": {...}}) share one order, kept in their `pos` columns."""
     c.execute("DELETE FROM playlist_items WHERE playlist_id=?", (pid,))
-    c.executemany("INSERT INTO playlist_items(playlist_id, tag_id, pos, note) VALUES (?,?,?,?)",
-                  [(pid, int(it["tag_id"]), i, it.get("note") or "") for i, it in enumerate(items)])
+    c.execute("DELETE FROM playlist_cards WHERE playlist_id=?", (pid,))
+    c.executemany(
+        "INSERT INTO playlist_items(playlist_id, tag_id, pos, note, verdict, theme, better) VALUES (?,?,?,?,?,?,?)",
+        [(pid, int(it["tag_id"]), i, it.get("note") or "",
+          it.get("verdict") if it.get("verdict") in VERDICTS else "",
+          it.get("theme") if it.get("theme") in THEMES else "", it.get("better") or "")
+         for i, it in enumerate(items) if not isinstance(it.get("card"), dict)])
+    c.executemany(
+        "INSERT INTO playlist_cards(playlist_id, pos, label, headline, body, dur) VALUES (?,?,?,?,?,?)",
+        [(pid, i, str(cd.get("label") or ""), str(cd.get("headline") or ""), str(cd.get("body") or ""),
+          _card_dur(cd.get("dur")))
+         for i, it in enumerate(items) if isinstance(cd := it.get("card"), dict)])
+
+
+def _review_json(review) -> str:
+    if not isinstance(review, dict):
+        return ""
+    r = {k: review.get(k) for k in REVIEW_FIELDS if review.get(k) not in (None, "")}
+    if "rating" in r:
+        try:
+            r["rating"] = max(1, min(10, int(r["rating"])))
+        except (TypeError, ValueError):
+            del r["rating"]
+    if "minutes" in r:   # minutes played
+        try:
+            r["minutes"] = max(1, min(150, int(r["minutes"])))
+        except (TypeError, ValueError):
+            del r["minutes"]
+    return json.dumps({k: (v if k in ("rating", "minutes") else str(v)) for k, v in r.items()}) if r else ""
+
+
+PC_MAX_STATS = 6
+PC_MAX_BYTES = 200_000
+
+
+def _player_card_json(pc) -> str:
+    """Player card settings: the imported stats (`source`, trimmed by the browser), up to PC_MAX_STATS chosen
+    stats [{key, label}] and `flip` (mirror the heatmap). Empty when nothing was imported."""
+    if not isinstance(pc, dict) or not isinstance(pc.get("source"), dict):
+        return ""
+    src = pc["source"]
+    if not isinstance(src.get("stats"), dict) or not isinstance(src.get("player"), dict):
+        raise HTTPException(400, "Player card data is missing its player or stats")
+    keys = set(src["stats"])
+    chosen = [{"key": str(x["key"]), "label": str(x.get("label") or "")[:60]} for x in pc.get("stats") or []
+              if isinstance(x, dict) and x.get("key") in keys][:PC_MAX_STATS]
+    out = json.dumps({"source": src, "stats": chosen, "flip": bool(pc.get("flip"))}, ensure_ascii=False)
+    if len(out) > PC_MAX_BYTES:
+        raise HTTPException(400, "Player card data is too large")
+    return out
+
+
+PHOTO_TYPES = {b"\x89PNG\r\n\x1a\n": ".png", b"\xff\xd8\xff": ".jpg", b"RIFF": ".webp"}
+PHOTO_MAX_BYTES = 15 * 1024 * 1024
+
+
+def _photo(pid) -> Path | None:
+    """The player photo uploaded for playlist `pid`, if any."""
+    return next((f for f in db.PHOTOS.glob(f"{int(pid)}.*") if f.suffix in PHOTO_TYPES.values()), None)
+
+
+def _player_photo(player_id) -> Path | None:
+    """The photo all of a player's playlists share, if any."""
+    return next((f for f in db.PHOTOS.glob(f"p{int(player_id)}.*") if f.suffix in PHOTO_TYPES.values()), None)
+
+
+def _photo_slot(pid) -> tuple[str, Path | None]:
+    """Where playlist `pid`'s photo lives (file stem, current file): its own, or its player's when it shares
+    the player's card."""
+    with db.conn() as c:
+        p = db.one(c.execute("SELECT * FROM playlists WHERE id=?", (pid,)))
+    if not p:
+        raise HTTPException(404, "Playlist not found")
+    if _shares(p)[1]:
+        return f"p{p['player_id']}", _player_photo(p["player_id"])
+    return str(int(pid)), _photo(pid)
+
+
+def _unlink(path: Path, tries=5) -> bool:
+    """Delete a file; on Windows a file still being served can be locked for a moment, so retry briefly."""
+    for i in range(tries):
+        try:
+            path.unlink(missing_ok=True)
+            return True
+        except PermissionError:
+            time.sleep(0.1 * (i + 1))
+    return False
+
+
+def _remove_playlist_files(pid):
+    """Best effort: the playlist is already gone, so a locked file is left behind rather than failing."""
+    if (ph := _photo(pid)):
+        _unlink(ph)
+    export.remove_card_frames(pid)
+
+
+def _remove_player_files(player_id):
+    if (ph := _player_photo(player_id)):
+        _unlink(ph)
 
 
 @app.post("/api/matches/{mid}/playlists")
 def create_playlist(mid: int, body: dict = Body(...)):
     with db.conn() as c:
         _match(c, mid)
-        pid = c.execute("INSERT INTO playlists(match_id, name) VALUES (?,?)",
-                        (mid, body.get("name") or "Playlist")).lastrowid
+        sort = c.execute("SELECT COALESCE(MAX(sort), 0) + 1 FROM playlists WHERE match_id=?", (mid,)).fetchone()[0]
+        pid = c.execute("INSERT INTO playlists(match_id, name, review, notes, sort, player_id) VALUES (?,?,?,?,?,?)",
+                        (mid, body.get("name") or "Playlist", _review_json(body.get("review")),
+                         str(body.get("notes") or ""), sort, _player_id(c, mid, body.get("player_id")))).lastrowid
         _save_items(c, pid, body.get("items") or [])
         return next(p for p in _playlists(c, mid) if p["id"] == pid)
 
@@ -430,17 +729,101 @@ def update_playlist(pid: int, body: dict = Body(...)):
         p = db.one(c.execute("SELECT * FROM playlists WHERE id=?", (pid,)))
         if not p:
             raise HTTPException(404, "Playlist not found")
+        if "player_id" in body:
+            c.execute("UPDATE playlists SET player_id=? WHERE id=?", (_player_id(c, p["match_id"], body["player_id"]), pid))
+            p = db.one(c.execute("SELECT * FROM playlists WHERE id=?", (pid,)))
+        # A player's playlist without its own review / card edits the one all the player's playlists share.
+        review_shared, card_shared = _shares(p)
         if "name" in body:
             c.execute("UPDATE playlists SET name=? WHERE id=?", (body["name"], pid))
+        if "review" in body:
+            if review_shared:
+                _set_profile(c, p["player_id"], "review", _review_json(body["review"]))
+            else:
+                c.execute("UPDATE playlists SET review=? WHERE id=?", (_review_json(body["review"]), pid))
+        if "notes" in body:
+            c.execute("UPDATE playlists SET notes=? WHERE id=?", (str(body["notes"] or ""), pid))
+        if "player_card" in body:
+            if card_shared:
+                _set_profile(c, p["player_id"], "player_card", _player_card_json(body["player_card"]))
+            else:
+                c.execute("UPDATE playlists SET player_card=? WHERE id=?", (_player_card_json(body["player_card"]), pid))
         if "items" in body:
             _save_items(c, pid, body["items"])
         return next(x for x in _playlists(c, p["match_id"]) if x["id"] == pid)
+
+
+@app.put("/api/matches/{mid}/playlists/order")
+def order_playlists(mid: int, body: dict = Body(...)):
+    """body = {"ids": [playlist ids in the new order]}; ids of other matches are ignored."""
+    with db.conn() as c:
+        c.executemany("UPDATE playlists SET sort=? WHERE id=? AND match_id=?",
+                      [(i + 1, int(pid), mid) for i, pid in enumerate(body.get("ids") or [])])
+        return _playlists(c, mid)
 
 
 @app.delete("/api/playlists/{pid}")
 def delete_playlist(pid: int):
     with db.conn() as c:
         c.execute("DELETE FROM playlists WHERE id=?", (pid,))
+    _remove_playlist_files(pid)
+    return {"ok": True}
+
+
+def _playlist_exists(pid):
+    with db.conn() as c:
+        if not c.execute("SELECT 1 FROM playlists WHERE id=?", (pid,)).fetchone():
+            raise HTTPException(404, "Playlist not found")
+
+
+@app.get("/api/playlists/{pid}/photo")
+def get_photo(pid: int):
+    _, ph = _photo_slot(pid)
+    if not ph:
+        raise HTTPException(404, "No photo")
+    return FileResponse(ph, media_type=mimetypes.guess_type(ph.name)[0] or "application/octet-stream")
+
+
+@app.put("/api/playlists/{pid}/photo")
+async def put_photo(pid: int, request: Request):
+    """Player photo for the closing player card: the raw PNG / JPEG / WebP file as the body."""
+    stem, old = _photo_slot(pid)
+    data = await request.body()
+    ext = next((e for sig, e in PHOTO_TYPES.items() if data.startswith(sig)), None)
+    if ext == ".webp" and data[8:12] != b"WEBP":
+        ext = None
+    if not ext:
+        raise HTTPException(400, "Photo must be a PNG, JPEG or WebP image")
+    if len(data) > PHOTO_MAX_BYTES:
+        raise HTTPException(400, "Photo is larger than 15 MB")
+    if old and not _unlink(old):
+        raise HTTPException(409, "The old photo is still in use — try again in a moment")
+    (db.PHOTOS / f"{stem}{ext}").write_bytes(data)
+    return {"photo": int(time.time())}
+
+
+@app.delete("/api/playlists/{pid}/photo")
+def delete_photo(pid: int):
+    if (ph := _photo_slot(pid)[1]) and not _unlink(ph):
+        raise HTTPException(409, "The photo is in use — try again in a moment")
+    return {"ok": True}
+
+
+@app.post("/api/playlists/{pid}/card_frames")
+async def save_card_frames(pid: int, request: Request, fps: int, sizes: str):
+    """The player card's build-in for exports: JPEG frames back to back, split by `sizes`; the last one is held."""
+    _playlist_exists(pid)
+    data = await request.body()
+    try:
+        lens = [int(n) for n in sizes.split(",")]
+    except ValueError:
+        raise HTTPException(400, "Bad frame sizes")
+    if not (1 <= fps <= 60 and 1 <= len(lens) <= 400 and sum(lens) == len(data)):
+        raise HTTPException(400, "Frame data doesn't match its description")
+    try:
+        export.save_card_frames(pid, data, lens, fps)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     return {"ok": True}
 
 
@@ -566,6 +949,86 @@ def export_csv(mid: int):
 
 
 # ---------------- jobs ----------------
+def _cards(cards, pid=None) -> list[dict]:
+    """Title cards rendered by the browser, 2–30 s on screen: at most one intro and one outro, plus story cards
+    that each play before the clip of tag `before` (None = after the last clip). The player card ("player") has
+    no PNG: its frames were uploaded for playlist `pid` beforehand."""
+    out, story = {}, []
+    for cd in cards or []:
+        if isinstance(cd, dict) and cd.get("pos") == "player":
+            if pid is None or not export.card_frames(pid):
+                raise HTTPException(400, "The player card's frames are missing — try the export again")
+            try:
+                dur = max(CARD_MIN_S, min(CARD_MAX_S, float(cd.get("dur") or 15)))
+            except (TypeError, ValueError):
+                dur = 15.0
+            out["player"] = {"pos": "player", "pid": int(pid), "dur": dur}
+            continue
+        if not (isinstance(cd, dict) and str(cd.get("png", "")).startswith("data:image/png")):
+            continue
+        try:
+            dur = max(CARD_MIN_S, min(CARD_MAX_S, float(cd.get("dur") or 5)))
+        except (TypeError, ValueError):
+            dur = 5.0
+        if cd.get("pos") in ("intro", "outro"):
+            out[cd["pos"]] = {"pos": cd["pos"], "png": cd["png"], "dur": dur}
+        elif cd.get("pos") == "story" and len(story) < 100:
+            before = cd.get("before")
+            story.append({"pos": "story", "png": cd["png"], "dur": dur,
+                          "before": int(before) if isinstance(before, (int, float)) else None})
+    return [*out.values(), *story]
+
+
+def _targets(body) -> list[dict]:
+    """Export targets: each a preset with its overrides. An old single-target body (just `resolution`) still works."""
+    keep = ("preset", "resolution", "fps", "codec", "level", "video_kbps", "estimate")
+    ts = [{k: t.get(k) for k in keep} for t in body.get("targets") or [] if isinstance(t, dict)]
+    ts = ts or [{"preset": "whatsapp", "resolution": body.get("resolution")}]
+    for t in ts:
+        t["fast"] = bool(body.get("fast"))
+    return ts[:8]
+
+
+def _source(body) -> tuple[str, dict, bool]:
+    """The video a dialog is estimating: the match video (with captions and logo to draw) or an export file."""
+    if body.get("export_name"):
+        try:
+            path = str(export.export_file(str(body["export_name"])))
+        except PermissionError as e:
+            raise HTTPException(403, str(e))
+        except FileNotFoundError:
+            raise HTTPException(404, "File not found")
+        return path, export.probe(path), False
+    with db.conn() as c:
+        m = _match(c, int(body.get("match_id") or 0))
+    if not m.get("video_path") or not Path(m["video_path"]).is_file():
+        raise HTTPException(404, "Match video not found")
+    return m["video_path"], export.probe(m["video_path"]), True
+
+
+@app.post("/api/export/plan")
+def export_plan(body: dict = Body(...)):
+    """The concrete settings (size, frame rate, codec, bitrates) of each target, for the dialog's size estimates."""
+    if not export.ffmpeg_ok():
+        raise HTTPException(400, "ffmpeg/ffprobe not found on PATH")
+    _, info, _ = _source(body)
+    return {"source": {k: info[k] for k in ("width", "height", "fps", "duration", "vcodec")},
+            "plans": [export.resolve(info, t) for t in _targets(body)]}
+
+
+@app.post("/api/export/speedtest")
+def export_speedtest(body: dict = Body(...)):
+    """Measure how fast one target renders on this machine (a few seconds; cached, approx while rendering)."""
+    if not export.ffmpeg_ok():
+        raise HTTPException(400, "ffmpeg/ffprobe not found on PATH")
+    src, info, filters = _source(body)
+    at = float(body.get("at") or info["duration"] / 2)
+    try:
+        return export.speed_test(src, info, at, export.resolve(info, _targets(body)[0]), filters)
+    except RuntimeError as e:
+        raise HTTPException(500, str(e))
+
+
 @app.post("/api/export")
 def start_export(body: dict = Body(...)):
     if not export.ffmpeg_ok():
@@ -573,12 +1036,74 @@ def start_export(body: dict = Body(...)):
     ids = [int(i) for i in body.get("tag_ids", [])]
     if not ids:
         raise HTTPException(400, "No clips selected")
-    job = export.start_export(int(body["match_id"]), ids, body.get("name") or "Highlights",
-                              {"resolution": body.get("resolution", "720"), "captions": body.get("captions", True),
-                               "show_notes": body.get("show_notes", True),
-                               "drawings": body.get("drawings", True), "logo": body.get("logo", True),
-                               "notes": {int(k): str(v) for k, v in (body.get("notes") or {}).items()}})
-    return export.public(job)
+    opts = {"captions": body.get("captions", True), "show_notes": body.get("show_notes", True),
+            "drawings": body.get("drawings", True), "logo": body.get("logo", True),
+            "music": str(body.get("music") or ""), "music_under": str(body.get("music_under") or ""),
+            "notes": {int(k): str(v) for k, v in (body.get("notes") or {}).items()},
+            "better": {int(k): str(v) for k, v in (body.get("better") or {}).items()},
+            "verdicts": {int(k): v for k, v in (body.get("verdicts") or {}).items() if v in VERDICTS},
+            "playlist_id": int(body["playlist_id"]) if body.get("playlist_id") else None,
+            "cards": _cards(body.get("cards"), int(body["playlist_id"]) if body.get("playlist_id") else None)}
+    jobs = [export.start_export(int(body["match_id"]), ids, body.get("name") or "Highlights", opts, t)
+            for t in _targets(body)]
+    return [export.public(j) for j in jobs]
+
+
+def _export_file(name) -> Path:
+    try:
+        return export.export_file(str(name or ""))
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except FileNotFoundError:
+        raise HTTPException(404, "File not found")
+
+
+@app.get("/api/exports")
+def exports():
+    if not export.ffmpeg_ok():
+        raise HTTPException(400, "ffmpeg/ffprobe not found on PATH")
+    return export.list_exports()
+
+
+@app.post("/api/exports/convert")
+def convert_export(body: dict = Body(...)):
+    """Re-encode a file from the exports folder (by bare name only) for one or more destinations."""
+    if not export.ffmpeg_ok():
+        raise HTTPException(400, "ffmpeg/ffprobe not found on PATH")
+    p = _export_file(body.get("name"))
+    return [export.public(export.start_convert(p, t)) for t in _targets(body)]
+
+
+@app.post("/api/exports/copy")
+def copy_export(body: dict = Body(...)):
+    try:
+        export.copy_to_clipboard(_export_file(body.get("name")))
+    except RuntimeError as e:
+        raise HTTPException(500, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/exports/delete")
+def delete_export(body: dict = Body(...)):
+    """Send an export to the Recycle Bin."""
+    try:
+        export.recycle(_export_file(body.get("name")))
+    except RuntimeError as e:
+        raise HTTPException(500, str(e))
+    return {"ok": True}
+
+
+@app.get("/api/exports/chapters")
+def export_chapters(name: str):
+    return {"text": export.chapters_for(_export_file(name))}
+
+
+@app.post("/api/jobs/{jid}/priority")
+def job_priority(jid: str, body: dict = Body(...)):
+    if jid not in export.JOBS:
+        raise HTTPException(404, "Job not found")
+    export.set_priority(jid, bool(body.get("fast")))
+    return export.public(export.JOBS[jid])
 
 
 @app.get("/api/jobs")

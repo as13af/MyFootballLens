@@ -17,7 +17,8 @@ const SHORTCUTS = [
   ['[ / ]', 'Slower / faster'], ['Letter', 'Tag for team A'], ['Shift+Letter', 'Tag for team B'],
   ['0–9', 'Descriptor on selected tag'], ['Enter', 'Play selected clip'], ['PgUp / PgDn', 'Previous / next tag'],
   ['N / Shift+N', 'Next / previous moment'],
-  ['Del', 'Delete selected tag'], ['`', 'Draw on frame'], ['Esc', 'Deselect / stop'],
+  ['Del', 'Delete selected tag (Drawings tab: ticked drawings)'], ['Ctrl+A', 'Tick all drawings (Drawings tab)'],
+  ['Ctrl+Z', 'Undo last bulk drawing delete'], ['`', 'Draw on frame'], ['Esc', 'Deselect / stop'],
 ];
 
 export function shortcutsHtml() {
@@ -118,7 +119,7 @@ function wire(t) {
   }));
   $('#iSetIn').onclick = () => { const v = video.currentTime; if (t.end == null || v < t.end) updateTag(t.id, { start: v }); };
   $('#iSetOut').onclick = () => { const v = video.currentTime; if (v > t.start) updateTag(t.id, { end: v }); };
-  $('#iPlay').onclick = () => playRange(t.start, t.end);
+  $('#iPlay').onclick = () => playRange(t.start, t.end, t.id);
   $('#iPlayers').onclick = (e) => {
     const b = e.target.closest('[data-pid]');
     if (b) updateTag(t.id, { player_id: +b.dataset.pid === t.player_id ? null : +b.dataset.pid });

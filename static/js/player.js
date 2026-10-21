@@ -1,6 +1,6 @@
 // HTML5 video + transport. The browser decodes (GPU); this module only reads currentTime.
 // One requestAnimationFrame loop runs while playing and stops when paused.
-import { S, emit, clockAt, halfAt } from './state.js';
+import { S, emit, clockAt, halfAt, drawingShown } from './state.js';
 import { $, esc, fmtTime, fmtClock, toast } from './ui.js';
 
 export const video = $('#video');
@@ -18,13 +18,13 @@ export const now = () => video.currentTime || 0;
 
 function loop() {
   const t = video.currentTime;
-  if (rangeEnd != null && t >= rangeEnd) { video.pause(); rangeEnd = null; }
+  if (rangeEnd != null && t >= rangeEnd) { video.pause(); rangeEnd = null; S.clipNow = null; }
   if (seq) {
     const it = seq.items[seq.i];
     if (t >= it.end || t < it.start - 1) nextInSequence();
   }
   if (!video.paused && $('#tDrawPause').checked && !document.body.classList.contains('drawing') && t - lastT < 1) {
-    const d = S.drawings.find((x) => x.t > lastT && x.t <= t);
+    const d = S.drawings.find((x) => x.t > lastT && x.t <= t && drawingShown(x));
     if (d) {
       lastT = d.t;
       video.pause();
@@ -93,7 +93,7 @@ export function togglePlay() {
 
 export function seek(t, { keepSeq = false } = {}) {
   if (!hasVideo()) return;
-  if (!keepSeq) { seq = null; updateSeqBadge(); rangeEnd = null; }
+  if (!keepSeq) { seq = null; updateSeqBadge(); rangeEnd = null; S.clipNow = null; }
   video.currentTime = Math.max(0, Math.min(t, (video.duration || t) - 0.01));
   if (video.paused) tickAll(video.currentTime);
 }
@@ -114,11 +114,13 @@ export function setRate(delta) {
   toast(`Speed ${RATES[i]}×`, { timeout: 800 });
 }
 
-export function playRange(start, end) {
+/** Play from `start` to `end`; `id` = the clip's tag, so only drawings for that clip pause it. */
+export function playRange(start, end, id = null) {
   if (!hasVideo()) return;
   seq = null; updateSeqBadge();
   seek(start, { keepSeq: true });
   rangeEnd = end;
+  S.clipNow = id;
   video.play();
 }
 
@@ -135,7 +137,7 @@ export function playSequence(items) {
 function nextInSequence() {
   seq.i += 1;
   if (seq.i >= seq.items.length) {
-    seq = null; video.pause(); updateSeqBadge();
+    seq = null; S.clipNow = null; video.pause(); updateSeqBadge();
     toast('Playlist finished', { timeout: 1500 });
     return;
   }
@@ -145,7 +147,7 @@ function nextInSequence() {
 
 export function stopSequence() {
   if (!seq && rangeEnd == null) return false;
-  seq = null; rangeEnd = null; updateSeqBadge();
+  seq = null; rangeEnd = null; S.clipNow = null; updateSeqBadge();
   return true;
 }
 
@@ -153,6 +155,7 @@ function updateSeqBadge() {
   const b = $('#seqBadge');
   if (!seq) { b.hidden = true; return; }
   const it = seq.items[seq.i];
+  S.clipNow = it.id ?? null;
   b.hidden = false;
   b.innerHTML = `▶ Playlist ${seq.i + 1}/${seq.items.length} · ${esc(it.label || '')} <span class="muted">(Esc to stop)</span>`;
   emit('seq', it.id);
@@ -166,4 +169,5 @@ $('#tFrameB').onclick = () => frame(-1);
 $('#tFrameF').onclick = () => frame(1);
 $('#tSpeed').onchange = (e) => { video.playbackRate = +e.target.value; };
 $('#tVol').oninput = (e) => { video.volume = +e.target.value; };
-video.addEventListener('click', () => { if (!document.body.classList.contains('drawing')) togglePlay(); });
+// A click plays/pauses, except while drawing or while a step-by-step drawing waits (then it shows the next part).
+video.addEventListener('click', () => { if (!document.body.matches('.drawing, .revealing')) togglePlay(); });

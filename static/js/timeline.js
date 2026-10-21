@@ -269,7 +269,7 @@ window.addEventListener('mouseup', (ev) => {
 
 canvas.addEventListener('dblclick', (ev) => {
   const h = hitTest(ev);
-  if (h.tag && h.tag.end != null) playRange(h.tag.start, h.tag.end);
+  if (h.tag && h.tag.end != null) playRange(h.tag.start, h.tag.end, h.tag.id);
 });
 
 canvas.addEventListener('mouseleave', () => tip(null));

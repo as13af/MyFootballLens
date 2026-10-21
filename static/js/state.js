@@ -14,6 +14,9 @@ export const S = {
   filters: { team: '', code: '', player: '', text: '' },
   openToggles: new Map(), // "code|team" -> tag id (toggle tags with no end yet)
   playing: new Set(),   // clips under the playhead (highlight.js)
+  focusPlayer: null,    // player picked in the Moments panel: only their drawings (and shared ones) show; null = all
+  clipNow: null,        // tag id of the clip being played on its own or in a playlist (player.js)
+  momentNow: null,      // tag id of the moment last jumped to (moments.js): drawing there is for its player
 };
 
 const listeners = {};
@@ -34,6 +37,25 @@ export const tagById = (id) => S.tags.find((t) => t.id === id);
 export const selectedTag = () => tagById(S.selectedId);
 export const playerById = (id) => S.match?.players?.find((p) => p.id === id);
 export const playerLabel = (p) => (p ? `#${p.number || '?'} ${p.name || ''}`.trim() : '');
+/** "Luke Vickery", else "#7", for titles and file names. */
+export const playerName = (p) => (p ? (p.name || '').trim() || `#${p.number || '?'}` : '');
+
+/** Default export file name for a player's clips: "Luke Vickery - Persijap Jepara Vs Persib Bandung". */
+export function exportName(playerId, fallback) {
+  const p = playerById(playerId);
+  return p ? `${playerName(p)} - ${S.match?.title || ''}`.replace(/ - $/, '') : fallback;
+}
+
+// A drawing with a player_id belongs to that player; without one it is shared.
+/** Does drawing `d` show on clip `t`? A player's drawing only on that player's clips; a shared one on any clip. */
+export const drawingFor = (d, t) => d.player_id == null || d.player_id === t?.player_id;
+/** Drawings shown on the video right now: while a clip plays, the ones for that clip; otherwise the
+ *  Moments panel's player's plus the shared ones (all of them when no player is picked). */
+export function drawingShown(d) {
+  const t = tagById(S.clipNow);
+  if (t) return drawingFor(d, t);
+  return S.focusPlayer == null || d.player_id == null || d.player_id === S.focusPlayer;
+}
 
 export const isUnsyncedLive = (t) => t.source === 'live' && !t.synced;
 

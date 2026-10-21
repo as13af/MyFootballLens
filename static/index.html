@@ -40,6 +40,9 @@
       <button data-act="paste">Paste timestamps…</button>
       <button data-act="csv">Export tags CSV</button>
       <button data-act="exports">Open exports folder</button>
+      <button data-act="exports-panel">Exports… (convert, copy, YouTube chapters)</button>
+      <hr>
+      <button data-act="del-drawings" class="danger">Delete all drawings…</button>
     </div>
   </div>
   <button id="btnTheme" class="ghost" title="Switch light / dark theme"></button>
@@ -87,6 +90,7 @@
         <div id="seqBadge" hidden></div>
       </div>
       <div id="drawBar" hidden>
+        <select id="drawOwner" title="Whose drawing this is: it only shows on that player's clips (in playback and exports). Shared shows on every clip over it."></select>
         <div class="seg" id="drawTools">
           <button data-tool="select" title="Select: click a shape to move it, drag its points, Del deletes, double-click text to edit">
             <svg viewBox="0 0 20 20"><path d="M5 3 L5 16 L8.5 12.5 L11 18 L13 17 L10.5 11.5 L15 11.5 Z" fill="currentColor"/></svg></button>
@@ -107,16 +111,18 @@
         </div>
         <div class="seg" id="drawColors"></div>
         <select id="drawWidth" title="Line width"><option value="3">Thin</option><option value="5" selected>Medium</option><option value="8">Thick</option></select>
+        <button id="drawBoth" class="ghost" title="Head at both ends (↔) for the next arrows and runs">↔</button>
         <div class="seg" id="drawMotion">
-          <button id="drawIn" title="Draw-on: the shape draws itself in when the drawing appears">Draw-on</button>
-          <select id="drawLoop" title="Looping effect once the shape has drawn on"></select>
+          <span class="lbl">Intro</span><select id="drawIntro" title="How the shape appears"></select>
+          <span class="lbl">Loop</span><select id="drawLoop" title="What the shape does after it has appeared"></select>
         </div>
-        <button id="drawPreview" class="ghost" title="Replay the animation from the start">▶ Preview</button>
+        <button id="drawPreview" class="ghost" title="Replay the freeze, then let Live shapes carry on over the playing video (Space)">▶ Preview</button>
         <label class="inline" title="Freeze-frame length in playback and exports">Hold <input id="drawHold" type="number" min="0.5" max="30" step="0.5" value="3">s</label>
         <span class="spacer"></span>
         <button id="drawUndo" class="ghost" title="Ctrl+Z">Undo</button>
-        <button id="drawClear" class="ghost">Clear</button>
+        <button id="drawClear" class="ghost" title="Empty this sketch (saved drawings are untouched until you save)">Clear canvas</button>
         <button id="drawDelete" class="ghost danger" hidden>Delete</button>
+        <button id="drawNew" class="ghost" title="Leave this drawing (unsaved changes are dropped) and start a new one at the playhead" hidden>＋ New</button>
         <button id="drawSave" class="primary">Save drawing</button>
         <button id="drawClose" class="ghost" title="Esc">✕</button>
       </div>
@@ -153,6 +159,7 @@
         <div id="codeWindow" class="code-grid"></div>
       </aside>
       <aside id="inspector"></aside>
+      <aside id="motionPanel" hidden></aside>
     </div>
 
     <div id="lowerPane">
