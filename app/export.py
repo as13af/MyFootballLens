@@ -19,12 +19,13 @@ import time
 import uuid
 from pathlib import Path
 
-from . import db
+from . import brand, db
 
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 LOW_PRIO = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
 NORMAL_PRIO = getattr(subprocess, "NORMAL_PRIORITY_CLASS", 0)
 FLAGS = NO_WINDOW | LOW_PRIO
+NO_CAP = ("", "")   # (info line, notes) of a segment without a caption
 # Caption font: bundled Inter SemiBold (OFL), falling back to system fonts.
 FONT = next((str(f) for f in (Path(__file__).parent / "assets" / "fonts" / "Inter-600.ttf",
                               Path("C:/Windows/Fonts/arialbd.ttf"), Path("C:/Windows/Fonts/arial.ttf"),
@@ -65,9 +66,6 @@ PRESETS = {
     "whatsapp_hd": {"label": "WhatsApp (document, HD)", "suffix": "WhatsApp HD", "codec": "hevc", "res": "1080",
                     "fps": "30", "kbps": 1450, "audio": 128, "limit_mb": 2000, "plays": "iPhone · Android · VLC",
                     "tip": "In WhatsApp: Attach → Document, so it arrives in full quality instead of being compressed."},
-    "monday": {"label": "monday.com", "suffix": "monday", "codec": "h264", "res": "720", "fps": "30",
-               "kbps": 1500, "audio": 128, "limit_mb": 500, "plays": "Browser preview · every player",
-               "tip": "Drag it into the item's Files column or into an update (500 MB per file)."},
     "youtube": {"label": "YouTube", "suffix": "YouTube", "codec": "h264", "res": "1080", "fps": "source",
                 "kbps": 4400, "audio": 160, "limit_mb": None, "plays": "YouTube (≈ its recommended bitrate)",
                 "tip": "Upload it, then paste the description with chapters (Data → Exports… → YouTube description)."},
@@ -147,7 +145,7 @@ def export_aenc(s) -> list[str]:
 
 def probe(path: str) -> dict:
     r = subprocess.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
-                       capture_output=True, text=True, creationflags=NO_WINDOW)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
     if r.returncode != 0:
         raise ValueError(r.stderr.strip() or "ffprobe failed")
     info = json.loads(r.stdout)
@@ -173,7 +171,7 @@ def probe(path: str) -> dict:
 JOBS: dict[str, dict] = {}
 
 
-RENDERS = ("export", "convert")      # these take turns (one at a time, in order); proxies run alongside
+RENDERS = ("export", "convert", "heatmap")   # these take turns (one at a time, in order); proxies run alongside
 _render_queue: list[str] = []      # job ids, first = the one rendering now
 _render_cond = threading.Condition()
 
@@ -355,14 +353,78 @@ def _caption(textfile, h) -> str:
 WATERMARK = Path(__file__).parent / "assets" / "watermark.png"   # made from logo/2131.png, white removed
 
 
-def _logo(index, h) -> str:
-    """Overlay the transparent logo (input `index`) bottom-right: ~12% of the frame height, 85% opacity.
+def _brand_caption(cap, tmp: Path, i: int, w, h) -> str:
+    """Custom look, top-right: the info line UPPERCASE in the heading font, black on a white chip (shrunk, then
+    split in two at a ' · ', to fit 70% of the width), and the notes under it in the body font, white on black."""
+    info, notes = cap
+    fs = _caption_size(h)
+    m = round(fs * 1.1)
+    out, y = "", m
+    max_px = w * 0.7
+    if info and (font := brand.font_for("heading", 800)):
+        info = brand.fit_text(info.upper(), font)
+        size = round(fs * 0.82)
+        while size > fs * 0.62 and brand.text_width(info, font, size) > max_px:
+            size -= 1
+        lines = [info]
+        if brand.text_width(info, font, size) > max_px and "  ·  " in info:
+            parts = info.split("  ·  ")
+            half = lambda k: abs(brand.text_width("  ·  ".join(parts[:k]), font, size)   # noqa: E731
+                                 - brand.text_width("  ·  ".join(parts[k:]), font, size))
+            cut = min(range(1, len(parts)), key=half)
+            lines = ["  ·  ".join(parts[:cut]), "  ·  ".join(parts[cut:])]
+        out += _drawtext(font, "\n".join(lines), tmp / f"capi{i:04d}.txt", size, "0x0A0A0A", "white", m, y)
+        y += _box_height(font, size, len(lines)) + round(fs * 0.25)
+    if notes and (font := brand.font_for("body", 400)):
+        lines = [brand.fit_text(line, font) for line in notes.split("\n")]
+        out += _drawtext(font, "\n".join(lines), tmp / f"capn{i:04d}.txt", _note_size(h), "white", "black@0.72", m, y)
+    return out
+
+
+def _note_size(h) -> int:
+    return round(_caption_size(h) * 0.86)
+
+
+def _box_pad(size) -> int:
+    return round(size * 0.5)
+
+
+def _box_height(font, size, n) -> int:
+    """Height of a _drawtext box of `n` lines: drawtext's font-based line height plus the padding."""
+    line = (font["asc"] - font["desc"]) * size / font["upm"]
+    return round(n * line + (n - 1) * round(size * 0.3) + 2 * _box_pad(size))
+
+
+def _drawtext(font, text, textfile: Path, size, color, box, m, y) -> str:
+    """Right-aligned text block whose box's top-right corner sits `m` px in from the frame's right edge, at `y`."""
+    textfile.write_text(text, encoding="utf-8", newline="\n")
+    b = _box_pad(size)
+    return (f",drawtext=fontfile='{_esc(font['path'])}':textfile='{_esc(textfile)}':expansion=none:"
+            f"fontsize={size}:fontcolor={color}:box=1:boxcolor={box}:boxborderw={b}:line_spacing={round(size * .3)}:"
+            f"text_align=R:y_align=font:x=w-tw-{m + b}:y={y + b}")
+
+
+def _logo(index, h, look="mfl") -> str:
+    """Overlay the transparent logo (input `index`) bottom-right at 85% opacity: the square MFL logo ~12% of the
+    frame height, the custom wordmark (wide, its shadow padding included) ~6.6%, keeping its shape.
     Expects the main chain to end in [v0]; produces [v]."""
-    size = max(48, round(h * 0.12))
-    size -= size % 2
     m = round(h * 0.025)
-    return (f";[{index}:v]scale={size}:{size}:flags=lanczos,format=rgba,colorchannelmixer=aa=0.85[lg];"
+    if look == "custom":
+        size = max(24, round(h * 0.066))
+        scale = f"scale=-2:{size - size % 2}"
+    else:
+        size = max(48, round(h * 0.12))
+        size -= size % 2
+        scale = f"scale={size}:{size}"
+    return (f";[{index}:v]{scale}:flags=lanczos,format=rgba,colorchannelmixer=aa=0.85[lg];"
             f"[v0][lg]overlay=W-w-{m}:H-h-{m}[v]")
+
+
+def watermark(look) -> Path | None:
+    """The logo for exports in `look`: the MFL one, or your own wordmark (None if there isn't one)."""
+    if look == "custom":
+        return brand.logo("watermark")
+    return WATERMARK if WATERMARK.exists() else None
 
 
 # ---------------- background music ----------------
@@ -466,6 +528,20 @@ def start_export(match_id: int, tag_ids: list[int], name: str, opts: dict, targe
     return _start(job, _export, match_id, tag_ids, name, opts, target)
 
 
+def drawing_owner(d):
+    """Whose drawing `d` is: ("p", player id), ("t", "A" / "B") for a team's, or None when shared."""
+    if d.get("player_id") is not None:
+        return ("p", d["player_id"])
+    return ("t", d["team"]) if d.get("team") in ("A", "B") else None
+
+
+def tag_owner(t):
+    """Whose clip `t` is: its player's, its team's when it is a team moment, else nobody's (None)."""
+    if t.get("player_id") is not None:
+        return ("p", t["player_id"])
+    return ("t", t["team"]) if t.get("for_team") and t.get("team") in ("A", "B") else None
+
+
 def _export(job, match_id, tag_ids, name, opts, target):
     with db.conn() as c:
         match = db.one(c.execute("SELECT * FROM matches WHERE id=?", (match_id,)))
@@ -482,7 +558,12 @@ def _export(job, match_id, tag_ids, name, opts, target):
     captions = opts.get("captions", True)
     show_notes = opts.get("show_notes", True)
     use_drawings = opts.get("drawings", True)
-    use_logo = opts.get("logo", True) and WATERMARK.exists()
+    look = "custom" if opts.get("look") == "custom" and brand.fonts() else "mfl"
+    logo_png = watermark(look) if opts.get("logo", True) else None
+    use_logo = logo_png is not None
+    body = brand.font_for("body") if look == "custom" else None
+    # Note lines: wrapped by measured width in the custom body font, by character count in Inter.
+    note_wrap = (lambda s: brand.wrap(s, body, _note_size(h), w * 0.6)) if body else _note_width(w, h)
     venc, aenc = export_venc(st), export_aenc(st)
     vtag = ["-tag:v", "hvc1"] if enc.startswith("hevc") else []   # stream copies keep the tag phones need
 
@@ -498,7 +579,7 @@ def _export(job, match_id, tag_ids, name, opts, target):
     for cd in opts.get("cards") or []:
         if cd["pos"] == "story":
             story.setdefault(cd["before"] if cd["before"] in tags else None, []).append(
-                {"type": "card", "hold": cd["dur"], "png": cd["png"], "cap": "", "fade": CARD_FADE, "chap": "Story"})
+                {"type": "card", "hold": cd["dur"], "png": cd["png"], "cap": NO_CAP, "fade": CARD_FADE, "chap": "Story"})
     segs = []
     for n, t in enumerate(clips, 1):
         segs += story.pop(t["id"], [])
@@ -506,10 +587,10 @@ def _export(job, match_id, tag_ids, name, opts, target):
         if e - s < 0.2:
             continue
         cap = _caption_text(t, match, players, n, len(clips), opts.get("notes", {}).get(t["id"]),
-                            info=captions, notes=show_notes, wrap=_note_width(w, h),
+                            info=captions, notes=show_notes, wrap=note_wrap,
                             better=opts.get("better", {}).get(t["id"]), verdict=opts.get("verdicts", {}).get(t["id"]))
-        # A player's drawing only shows on that player's clips; a shared one (no player) on any clip over it.
-        mine = lambda d, t=t: d.get("player_id") is None or d["player_id"] == t.get("player_id")   # noqa: E731
+        # A player's drawing only shows on that player's clips, a team's on its team moments; a shared one on any.
+        mine = lambda d, t=t: drawing_owner(d) in (None, tag_owner(t))   # noqa: E731
         pts = [d for d in drawings if use_drawings and s <= d["t"] < e and mine(d) and d.get("png_path")
                and Path(d["png_path"]).exists()]
         clip_lives = [L for L in lives if mine(L)]
@@ -535,14 +616,14 @@ def _export(job, match_id, tag_ids, name, opts, target):
     cards = {cd["pos"]: cd for cd in opts.get("cards") or [] if cd["pos"] != "story"}
     n_story = sum(cd["pos"] == "story" for cd in opts.get("cards") or [])
     if "intro" in cards:
-        segs.insert(0, {"type": "card", "hold": cards["intro"]["dur"], "png": cards["intro"]["png"], "cap": "",
+        segs.insert(0, {"type": "card", "hold": cards["intro"]["dur"], "png": cards["intro"]["png"], "cap": NO_CAP,
                         "chap": "Intro"})
     if "outro" in cards:
-        segs.append({"type": "card", "hold": cards["outro"]["dur"], "png": cards["outro"]["png"], "cap": "",
+        segs.append({"type": "card", "hold": cards["outro"]["dur"], "png": cards["outro"]["png"], "cap": NO_CAP,
                      "chap": "Review"})
     # The player card closes the video: its build-in frames, the last one held, then a slow fade to black.
     if "player" in cards and (pc := card_frames(cards["player"]["pid"])):
-        segs.append({"type": "card", "hold": cards["player"]["dur"], "frames": pc, "cap": "",
+        segs.append({"type": "card", "hold": cards["player"]["dur"], "frames": pc, "cap": NO_CAP,
                      "fade": CARD_FADE, "fade_out": PLAYER_FADE_OUT, "chap": "Player card"})
     total = sum((x["e"] - x["s"]) if x["type"] == "span" else x["hold"] for x in segs)
     # Music "under" clips: one track through the whole video, quiet under the clips and swelling for each
@@ -563,10 +644,15 @@ def _export(job, match_id, tag_ids, name, opts, target):
                               "-ar", "48000", "-ac", "2", str(music)], 0, 0, total)
         for i, sg in enumerate(segs):
             out = tmp / f"seg{i:04d}.mp4"
-            capfile = tmp / f"cap{i:04d}.txt"
-            # newline="\n": Windows "\r\n" would show up as an extra blank line in drawtext
-            capfile.write_text(sg["cap"], encoding="utf-8", newline="\n")
-            cap_f = _caption(capfile, h) if sg["cap"] else ""
+            if look == "custom":
+                cap_f = _brand_caption(sg["cap"], tmp, i, w, h)
+            elif text := "\n".join(x for x in sg["cap"] if x):
+                capfile = tmp / f"cap{i:04d}.txt"
+                # newline="\n": Windows "\r\n" would show up as an extra blank line in drawtext
+                capfile.write_text(text, encoding="utf-8", newline="\n")
+                cap_f = _caption(capfile, h)
+            else:
+                cap_f = ""
             if sg["type"] == "span":
                 s0, dur = sg["s"], sg["e"] - sg["s"]
                 inputs = ["-ss", f"{s0:.3f}", "-t", f"{dur:.3f}", "-i", src]
@@ -588,8 +674,8 @@ def _export(job, match_id, tag_ids, name, opts, target):
                     inputs += ["-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
                 vf = f"{pre}{base}{_scale(w, h)}{cap_f},fps={fps}"
                 if use_logo:
-                    vf += "[v0]" + _logo(inputs.count("-i"), h)
-                    inputs += ["-i", str(WATERMARK)]
+                    vf += "[v0]" + _logo(inputs.count("-i"), h, look)
+                    inputs += ["-i", str(logo_png)]
                 else:
                     vf += "[v]"
                 args = [*inputs, "-filter_complex", vf, "-map", "[v]", *amap, *venc, *aenc,
@@ -631,8 +717,8 @@ def _export(job, match_id, tag_ids, name, opts, target):
                           f"{_scale(w, h)}{cap_f},fps={fps}")
                 logo_in = []
                 if use_logo:
-                    vf += "[v0]" + _logo(a_in + 1, h)
-                    logo_in = ["-i", str(WATERMARK)]
+                    vf += "[v0]" + _logo(a_in + 1, h, look)
+                    logo_in = ["-i", str(logo_png)]
                 else:
                     vf += "[v]"
                 if track and under is None:
@@ -742,13 +828,16 @@ def chapters_text(chapters) -> str:
 
 
 def _wrap2(text, wrap) -> list[str]:
+    """At most two lines: `wrap` = characters per line, or a function that wraps by measured width."""
+    if callable(wrap):
+        return wrap(text)
     return textwrap.wrap(" ".join(text.split()), width=wrap, max_lines=2, placeholder=" …", break_on_hyphens=False)
 
 
 def _caption_text(t, match, players, n, count, clip_note=None, *, info=True, notes=True, wrap=50,
-                  better=None, verdict=None) -> str:
-    """Caption box text: the info line (verdict · n/count · clock · event · team · player · labels) and/or the
-    note and its better option, each switched on separately. Each text wraps to at most two lines."""
+                  better=None, verdict=None) -> tuple[str, str]:
+    """(info line, note lines): verdict · n/count · clock · event · team · player · labels, and the note and its
+    better option, each switched on separately ('' when off). Each text wraps to at most two lines."""
     lines = []
     note = (clip_note or t.get("note") or "").strip()  # playlist clip note wins over the tag note
     if notes and note:
@@ -756,7 +845,7 @@ def _caption_text(t, match, players, n, count, clip_note=None, *, info=True, not
     if notes and (better or "").strip():
         lines += _wrap2(f"→ Better: {better.strip()}", wrap)
     if not info:
-        return "\n".join(lines)
+        return "", "\n".join(lines)
     team = {"A": match["team_a"], "B": match["team_b"]}.get(t.get("team") or "", "")
     parts = [f"{n}/{count}", db.fmt_clock(db.match_clock(t["start"], match)), t["code"]]
     if verdict in ("+", "-"):
@@ -769,7 +858,7 @@ def _caption_text(t, match, players, n, count, clip_note=None, *, info=True, not
     labels = ", ".join(l["label"] for l in t.get("labels", []))
     if labels:
         parts.append(labels)
-    return "\n".join(["  ·  ".join(parts), *lines])
+    return "  ·  ".join(parts), "\n".join(lines)
 
 
 # ---------------- proxy ----------------
@@ -951,7 +1040,7 @@ def _powershell(script: str, path: Path):
 
 
 def copy_to_clipboard(path: Path):
-    """Put the file itself on the clipboard, ready to paste into WhatsApp Desktop, monday.com or Explorer."""
+    """Put the file itself on the clipboard, ready to paste into WhatsApp Desktop, a chat app or Explorer."""
     _powershell("Set-Clipboard -LiteralPath $env:VAT_PATH", path)
 
 

@@ -4,6 +4,7 @@ import { S, on, emit, teamName, teamColor, codeColor } from './state.js';
 import { drawPitch, pitchSvgLines, L, W } from './pitch.js';
 import { $, esc, fitCanvas, fmtClock, tip, errToast } from './ui.js';
 import { cssVar } from './theme.js';
+import { statsPanels } from './addons.js';
 
 const el = $('#view-stats');
 let data = null, half = 0;
@@ -45,6 +46,7 @@ function render() {
       <button id="sCsv" class="ghost">CSV</button>
       <button id="sReport">Open report</button>
     </div>
+    <div id="sAddons"></div>
     <div class="cards">
       ${versus('Goals', d.score.A, d.score.B, { bar: false })}
       ${versus('Shots', d.shots_n.A, d.shots_n.B)}
@@ -102,6 +104,7 @@ function render() {
   shotMap();
   drawHeat();
   wire();
+  statsPanels($('#sAddons'));
 }
 
 const pct = (c) => (c.pct != null ? c.pct + '%' : '');

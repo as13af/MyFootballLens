@@ -1,9 +1,11 @@
 // Telestration: draw on a paused frame. Shapes are stored in normalised (0–1) video coordinates
 // and also rendered to a PNG at the video's resolution so ffmpeg can burn them into exports.
 import { api } from './api.js';
-import { S, on, emit, tagById, teamName, playerById, playerLabel, playerName, drawingShown } from './state.js';
+import { S, on, emit, tagById, teamName, playerById, playerLabel, playerName, drawingShown, ownerOf, ownerFields, tagOwner } from './state.js';
 import { video, hasVideo, onTick } from './player.js';
 import { $, $$, esc, fitCanvas, toast, errToast, hexBox } from './ui.js';
+import { brandFamilies, textFace } from './brand.js';
+import { keyMomentOf, makeKeyMoment } from './keymoments.js';
 import {
   CURVED, kindOf, LOOPS, LOOP_NAMES, ALL_LOOPS, SETTLE, SPEED, STRENGTH, COUNTS, motionOf, timeline, animLength,
   isAnimated, loopsForever, exportPlan, revealSteps, mixHex, introName, introsFor, autoIntro,
@@ -11,7 +13,10 @@ import {
 } from './motion.js';
 
 const canvas = $('#drawCanvas'), wrap = $('#videoWrap'), bar = $('#drawBar'), pop = $('#textPop'), panel = $('#motionPanel');
-const COLORS = ['#ffe14d', '#ffffff', '#ff4d4f', '#3b82f6', '#22c55e', '#f97316', '#111111'];
+const BASE_COLORS = ['#ffe14d', '#ffffff', '#ff4d4f', '#3b82f6', '#22c55e', '#f97316', '#111111'];
+// Custom look: white first (the default colour), then black, then the rest.
+const MONO_COLORS = ['#ffffff', '#111111', ...BASE_COLORS.filter((c) => c !== '#ffffff' && c !== '#111111')];
+let COLORS = BASE_COLORS;
 let active = false, tool = 'arrow', color = COLORS[0];
 let both = false;        // ↔: the next arrows and runs get a head at both ends
 const headed = (type) => ['arrow', 'dash'].includes(kindOf({ type }));
@@ -22,6 +27,7 @@ let drag = null;         // { kind: 'move' | 'pt', ... }
 let hist = [];           // undo snapshots of `shapes`
 let session = 0;         // counts draw-mode openings: a save that finishes after the editor moved on leaves it open
 let textEdit = null;     // { shape, index (null = new), before }
+// New text always starts in the original font; `font` on a shape = a family from the fonts folder.
 const textDefaults = { size: 30, wrap: 0.4, align: 'left', bold: true, italic: false, bg: 'dark' };
 // The drawing being edited freezes at T0; stepping the playhead past it edits live shapes' keyframes.
 let T0 = 0, previewing = null;   // previewing = { back: playhead to return to, phase: 'hold' | 'play' }
@@ -29,11 +35,26 @@ let T0 = 0, previewing = null;   // previewing = { back: playhead to return to, 
 /** Preset swatches, then a custom colour (the native picker, shown as one more swatch) and a HEX box. */
 function swatches(key, cur) {
   const custom = !COLORS.includes(cur);
-  return COLORS.map((c) => `<button data-${key}="${c}" title="${c}" class="${c === cur ? 'active' : ''}"><span style="background:${c}"></span></button>`).join('')
+  return presets(key, cur)
     + `<label class="swatch-pick ${custom ? 'active' : ''}" style="--cur:${esc(cur)}" title="Custom colour"><span></span><input type="color" data-pick="${key}" value="${esc(cur)}"></label>`
     + `<input class="swatch-hex mono" data-hex="${key}" value="${esc(cur)}" maxlength="7" spellcheck="false" title="HEX colour, e.g. #ffcc00 or #fc0">`;
 }
+const presets = (key, cur) => COLORS.map((c) => `<button data-${key}="${c}" title="${c}" class="${c === cur ? 'active' : ''}"><span style="background:${c}"></span></button>`).join('');
 $('#drawColors').innerHTML = swatches('c', COLORS[0]);
+
+/** Follow the look (swatch order and default colour); the brand fonts have loaded by now, so redraw text in them. */
+function applyLook(lk) {
+  const was = COLORS[0];
+  COLORS = lk === 'custom' ? MONO_COLORS : BASE_COLORS;
+  if (color === was) color = COLORS[0];
+  const root = $('#drawColors');
+  $$('[data-c]', root).forEach((b) => b.remove());
+  $('.swatch-pick', root).insertAdjacentHTML('beforebegin', presets('c', color));
+  syncSwatches(root, 'c', color);
+  $('#tpFontRow').hidden = !brandFamilies().length;
+  redraw();
+}
+on('look', applyLook);
 
 function videoRect() {
   const W = wrap.clientWidth, H = wrap.clientHeight;
@@ -148,7 +169,8 @@ function textLayout(ctx, sh, w, h) {
   const s = h / 720;
   const legacy = !sh.align;   // drawings saved before text options existed
   const fs = (sh.size ?? 30 * (sh.w || 5) / 5) * s;
-  ctx.font = `${sh.italic ? 'italic ' : ''}${sh.bold === false ? 500 : 700} ${fs}px system-ui, "Segoe UI", sans-serif`;
+  const face = textFace(sh.font, sh.bold !== false, sh.italic);
+  ctx.font = `${face.italic ? 'italic ' : ''}${face.weight} ${fs}px ${face.stack}`;
   const lh = fs * 1.22, pad = fs * 0.38;
   const left = sh.pts[0][0] * w;
   const maxW = sh.wrap ? Math.max(fs * 3, Math.min(sh.wrap * w, w - left - pad * 2)) : Infinity;
@@ -615,27 +637,49 @@ export function undo() {
 // ---------- draw mode ----------
 const drawingAt = (t, tol = 0.15, fits = drawingShown) => S.drawings.find((d) => Math.abs(d.t - t) <= tol && fits(d));
 
-// Whose drawing it is: undefined = not chosen yet (Save asks), null = shared (every clip over it), else a player id.
+// Whose drawing it is: undefined = not chosen yet (Save asks), null = shared (every clip over it), else an owner
+// key: 'p<id>' a player's, 'tA' / 'tB' a team's (only on its team moments).
 let owner;
 const ownerSel = $('#drawOwner');
 
 /** The moment last jumped to in the Moments panel, while the playhead is still inside its clip. */
 function momentHere() {
   const m = tagById(S.momentNow), t = video.currentTime;
-  return m?.player_id && t >= m.start - 0.05 && t <= Math.max(m.end ?? m.moment, m.moment) + 0.05 ? m : null;
+  return tagOwner(m) && t >= m.start - 0.05 && t <= Math.max(m.end ?? m.moment, m.moment) + 0.05 ? m : null;
 }
 
 function paintOwner() {
   const players = S.match?.players || [];
   const team = (k) => {
     const ps = players.filter((p) => p.team === k);
-    return ps.length ? `<optgroup label="${esc(teamName(k))}">${ps.map((p) => `<option value="${p.id}">${esc(playerLabel(p))}</option>`).join('')}</optgroup>` : '';
+    return `<optgroup label="${esc(teamName(k))}"><option value="t${k}">${esc(teamName(k))} · team</option>${ps.map((p) => `<option value="p${p.id}">${esc(playerLabel(p))}</option>`).join('')}</optgroup>`;
   };
-  ownerSel.innerHTML = `<option value="" disabled>Who is this for?</option><option value="shared">Shared · every player</option>${team('A')}${team('B')}`;
-  ownerSel.value = owner === undefined ? '' : owner === null ? 'shared' : String(owner);
+  ownerSel.innerHTML = `<option value="" disabled>Who is this for?</option><option value="shared">Shared · everyone</option>${team('A')}${team('B')}`;
+  ownerSel.value = owner === undefined ? '' : owner === null ? 'shared' : owner;
   ownerSel.classList.toggle('ask', owner === undefined);
 }
-ownerSel.onchange = () => { owner = ownerSel.value === 'shared' ? null : +ownerSel.value; ownerSel.blur(); paintOwner(); };
+ownerSel.onchange = () => { owner = ownerSel.value === 'shared' ? null : ownerSel.value; ownerSel.blur(); paintOwner(); };
+
+// ★ Key moment: saving also makes a Key moment clip around the drawing (for its player, in Moments, ready for
+// playlists). Ticked by default, remembered; shown ticked and locked when the drawing already is one.
+const keyBox = $('#drawKey'), keyNote = $('#drawKeyNote');
+let keyOn = (() => { try { return localStorage.getItem('vat-draw-key') !== '0'; } catch { return true; } })();
+function paintKey() {
+  const m = (editing && keyMomentOf(editing)) || momentHere();
+  keyBox.checked = !!m || keyOn;
+  keyBox.disabled = !!m;
+  $('#drawKeyWrap').title = m ? `Already a Key moment${m.note ? `: ${m.note}` : ''}`
+    : 'Also make this drawing a Key moment when you save: a clip around it for its player, listed in Moments and ready for playlists';
+  keyNote.hidden = !!m || !keyBox.checked;
+}
+keyBox.onchange = () => {
+  keyOn = keyBox.checked;
+  try { localStorage.setItem('vat-draw-key', keyOn ? '1' : '0'); } catch { /* not remembered */ }
+  keyBox.blur();
+  paintKey();
+  if (!keyNote.hidden) keyNote.focus();
+};
+keyNote.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); keyNote.blur(); } });
 
 export function enter(open = null) {
   if (!hasVideo()) { toast('Load a video first', { error: true }); return; }
@@ -650,11 +694,13 @@ export function enter(open = null) {
   // edit their keyframes), else a new one. On a moment that's its player's drawing (or a shared one), never
   // another player's: each player can have their own drawing on the same frame.
   const m = momentHere();
-  const here = drawingAt(video.currentTime, 0.15, m ? (d) => d.player_id == null || d.player_id === m.player_id : drawingShown);
+  const here = drawingAt(video.currentTime, 0.15, m ? (d) => !ownerOf(d) || ownerOf(d) === tagOwner(m) : drawingShown);
   const tail = open || here ? null : tailsAt(video.currentTime)[0];
   editing = open === 'new' ? null : open || here || tail || null;
-  owner = editing ? editing.player_id ?? null : m ? m.player_id : undefined;
+  owner = editing ? ownerOf(editing) || null : m ? tagOwner(m) : undefined;
   paintOwner();
+  keyNote.value = '';
+  paintKey();
   shapes = editing ? JSON.parse(editing.shapes) : [];
   hist = []; sel = null; cur = null;
   T0 = editing ? editing.t : video.currentTime;
@@ -783,7 +829,7 @@ async function save() {
   stopPreview(false);
   if (!shapes.length) { toast('Nothing drawn yet', { error: true }); return; }
   if (owner === undefined) {
-    toast('Who is this drawing for? Pick a player (or Shared) at the left of the drawing bar', { error: true });
+    toast('Who is this drawing for? Pick a player, a team or Shared at the left of the drawing bar', { error: true });
     ownerSel.focus();
     return;
   }
@@ -799,7 +845,7 @@ async function save() {
   const body = {
     t: T0, hold: holdNow(), end_t: tail ? T0 + tail : null,
     shapes: JSON.stringify(shapes), png: off.toDataURL('image/png'), thumb: thumbnail(shapes), reveal: revealOn ? 1 : 0,
-    player_id: mine,
+    ...ownerFields(mine),
   };
   const btn = $('#drawSave');
   btn.disabled = true;
@@ -821,9 +867,11 @@ async function save() {
       btn.textContent = 'Rendering live shapes…';
       await uploadFrames(d.id, shapes, vw, vh, true);
     }
+    const keyed = keyBox.checked && !keyBox.disabled && (await makeKeyMoment(d, keyNote.value)).made;
     emit('drawings');
     const who = mine == null ? 'Shared drawing saved' : `Drawing saved for ${playerName(playerById(mine))}`;
-    toast(tail ? `${who} — playback pauses here, then its live shapes keep moving for up to ${+tail.toFixed(1)} s`
+    toast(keyed ? `${who} as a ★ Key moment — it's in Moments, ready for a playlist`
+      : tail ? `${who} — playback pauses here, then its live shapes keep moving for up to ${+tail.toFixed(1)} s`
       : `${who} — playback pauses here and exports show a freeze-frame`);
     if (ours === session) exit();
   } catch (e) { errToast(e); } finally { btn.disabled = false; btn.textContent = 'Save drawing'; }
@@ -837,10 +885,9 @@ const FPS = 30;   // animation frame rate in exports
  * `tail`: the live shapes over the playing video after the freeze, every frame until the last one is gone.
  * Sent as one binary body of PNGs; `sizes` splits it.
  */
-async function uploadFrames(did, list, vw, vh, tail = false) {
+async function uploadFrames(did, list, vw, vh, tail = false, hold = holdNow()) {
   const k = Math.min(1, 1080 / vh);   // 4K sources: render at 1080p, ffmpeg scales it up to the frame
   const w = Math.round(vw * k), h = Math.round(vh * k);
-  const hold = holdNow();
   // tail: the frame after the last live shape is gone is empty, so it can stand as the "loop"
   const { intro, loop } = tail ? { intro: Math.ceil(tailLen(list) * FPS), loop: 1 } : exportPlan(list, FPS);
   // Drawing a frame takes well under a millisecond; PNG encoding is the slow part, and the browser
@@ -863,14 +910,33 @@ async function uploadFrames(did, list, vw, vh, tail = false) {
 }
 
 /** Small JPEG (frame + drawing) for the Drawings list. Same-origin video, so the canvas isn't tainted. */
-function thumbnail(list) {
-  const w = 320, h = Math.round(w * (video.videoHeight || 9) / (video.videoWidth || 16));
+function thumbnail(list, src = video) {
+  const w = 320, h = Math.round(w * (src.videoHeight || 9) / (src.videoWidth || 16));
   const c = document.createElement('canvas');
   c.width = w; c.height = h;
   const ctx = c.getContext('2d');
-  try { ctx.drawImage(video, 0, 0, w, h); } catch { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, w, h); }
+  try { ctx.drawImage(src, 0, 0, w, h); } catch { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, w, h); }
   renderShapes(ctx, list, w, h);
   return c.toDataURL('image/jpeg', 0.72);
+}
+
+/** Save drawing `d` with shapes `list` without opening the editor: its overlay for exports, its thumbnail and its
+ *  animation frames are drawn again. `src` = a <video> of the match video, seeked to the drawing (default the
+ *  player's, so pass another to leave the playhead alone). */
+export async function rerenderDrawing(d, list, src = video) {
+  if (Math.abs(src.currentTime - d.t) > 0.001) {
+    src.currentTime = d.t;
+    await new Promise((ok) => src.addEventListener('seeked', ok, { once: true }));
+  }
+  const vw = src.videoWidth, vh = src.videoHeight;
+  const off = Object.assign(document.createElement('canvas'), { width: vw, height: vh });
+  renderShapes(off.getContext('2d'), list, vw, vh);
+  Object.assign(d, await api.put(`/api/drawings/${d.id}`,
+    { shapes: JSON.stringify(list), png: off.toDataURL('image/png'), thumb: thumbnail(list, src) }));
+  const hold = d.hold || 3;
+  if (isAnimated(list)) await uploadFrames(d.id, list, vw, vh, false, hold);
+  if (tailLen(list)) await uploadFrames(d.id, list, vw, vh, true, hold);
+  return d;
 }
 
 export async function deleteDrawing(d) {
@@ -1114,8 +1180,28 @@ function syncPop() {
   $('#tpWrap').value = Math.round((sh.wrap || 1) * 100);
   $('#tpWrapVal').textContent = sh.wrap ? `${Math.round(sh.wrap * 100)}%` : 'off';
   $$('#tpAlign button').forEach((b) => b.classList.toggle('active', b.dataset.align === sh.align));
-  $$('#tpStyle button').forEach((b) => b.classList.toggle('active', !!sh[b.dataset.style]));
+  // B and I only where the font has that style; the original font has both.
+  const face = textFace(sh.font, sh.bold !== false, sh.italic);
+  const can = { bold: face.canBold, italic: face.canItalic };
+  $$('#tpStyle button').forEach((b) => {
+    const k = b.dataset.style;
+    b.disabled = !can[k];
+    b.classList.toggle('active', can[k] && !!sh[k]);
+    b.title = can[k] ? (k === 'bold' ? 'Bold' : 'Italic') : `${sh.font} has no ${k} style`;
+  });
+  fontOptions(sh.font);
   $$('#tpBg button').forEach((b) => b.classList.toggle('active', b.dataset.bg === sh.bg));
+}
+
+/** The text box's font list: Original, then each family in the fonts folder, every name shown in its own font. */
+function fontOptions(cur) {
+  const fams = brandFamilies().map((f) => f.family);
+  const missing = cur && !fams.includes(cur);   // no longer in the folder: kept, but drawn in the original font
+  const opt = (v, label) => `<option value="${esc(v)}" style="font-family: ${esc(textFace(v).stack)}">${esc(label)}</option>`;
+  const sel = $('#tpFontSel');
+  sel.innerHTML = opt('', 'Original') + fams.map((f) => opt(f, f)).join('') + (missing ? opt(cur, `${cur} (not installed)`) : '');
+  sel.value = cur || '';
+  sel.style.fontFamily = textFace(cur).stack;
 }
 
 function closeText(commit) {
@@ -1140,6 +1226,7 @@ $('#tpSize').addEventListener('input', (e) => editText((s) => { s.size = +e.targ
 $('#tpWrap').addEventListener('input', (e) => editText((s) => { s.wrap = +e.target.value / 100; }));
 $('#tpAlign').onclick = (e) => { const b = e.target.closest('[data-align]'); if (b) editText((s) => { s.align = b.dataset.align; }); };
 $('#tpStyle').onclick = (e) => { const b = e.target.closest('[data-style]'); if (b) editText((s) => { s[b.dataset.style] = !s[b.dataset.style]; }); };
+$('#tpFontSel').addEventListener('change', (e) => editText((s) => { if (e.target.value) s.font = e.target.value; else delete s.font; }));
 $('#tpBg').onclick = (e) => { const b = e.target.closest('[data-bg]'); if (b) editText((s) => { s.bg = b.dataset.bg; }); };
 $('#tpDone').onclick = () => closeText(true);
 $('#tpCancel').onclick = () => closeText(false);

@@ -1,0 +1,38 @@
+/* The /heatmap page: controls on the left, live preview on the right. Builds on app.css. */
+body.hm { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+.hm-top { display: flex; align-items: center; gap: 14px; height: var(--topbar-h); padding: 0 14px; border-bottom: 1px solid var(--line); flex: none; }
+.hm-top .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; }
+.hm-top .logo { width: 22px; height: 22px; }
+.hm-top a { text-decoration: none; }
+.hm-main { flex: 1; display: flex; min-height: 0; }
+.hm-side { width: 360px; flex: none; overflow-y: auto; border-right: 1px solid var(--line); padding: 8px 12px 24px; }
+.hm-box { border-bottom: 1px solid var(--line); padding: 10px 0; }
+.hm-box > summary { cursor: pointer; list-style: none; }
+.hm-box > summary::-webkit-details-marker { display: none; }
+.hm-box > summary h3::before { content: '▸ '; }
+.hm-box[open] > summary h3::before { content: '▾ '; }
+.hm-box h3 { display: inline; }
+section.hm-box > h3 { display: block; margin-bottom: 8px; }
+.hm-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.hm-row > label { width: 104px; flex: none; color: var(--text-2); }
+.hm-row input[type=range] { flex: 1; min-width: 0; }
+.hm-row output { width: 44px; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+.hm-row select, .hm-row input[type=text] { flex: 1; min-width: 0; }
+.hm-checks { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; margin-top: 8px; }
+.hm-checks label { display: flex; align-items: center; gap: 6px; }
+.hm-export .hm-checks { grid-template-columns: 1fr; }
+.hm-file .btn-like { display: inline-block; background: var(--accent); color: var(--accent-ink); border-radius: var(--radius);
+  padding: 6px 12px; font-weight: 600; cursor: pointer; margin: 2px 0 6px; }
+.hm-warn { margin-top: 6px; padding: 6px 8px; border: 1px solid var(--warn); border-radius: var(--radius); color: var(--warn); }
+.hm-export progress { width: 100%; margin-top: 10px; }
+#exportMsg { margin-top: 6px; white-space: pre-line; word-break: break-word; }
+.hm-stage { flex: 1; display: flex; flex-direction: column; min-width: 0; padding: 14px; gap: 10px; }
+.hm-canvas-wrap { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; position: relative; }
+#preview { max-width: 100%; max-height: 100%; box-shadow: 0 2px 18px rgba(0, 0, 0, .35); background: #0d0221; }
+#preview.alpha { background: repeating-conic-gradient(#3a3a46 0 25%, #24242c 0 50%) 0 0 / 32px 32px; }
+.hm-drophint { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; font-size: 22px; font-weight: 600;
+  border: 3px dashed var(--accent); background: rgba(13, 2, 33, .6); color: #fff; pointer-events: none; }
+.hm-stage.dragging .hm-drophint { display: flex; }
+.hm-transport { display: flex; align-items: center; gap: 10px; flex: none; }
+.hm-transport #scrub { flex: 1; }
+.hm-transport #clock { min-width: 120px; text-align: right; }

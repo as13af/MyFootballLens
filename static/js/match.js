@@ -25,7 +25,7 @@ function parseRoster(text, team, existing) {
 
 const score = (v) => (String(v).trim() === '' ? null : +v);
 
-// ---------- lineup import: the scouting program's *_lineup.json ----------
+// ---------- lineup import: Lens Data's *_lineup.json ----------
 const LINEUP_POS = { G: 'GK', D: 'DF', M: 'MF', F: 'FW' };
 
 /** {match: {date, competition, home_team, away_team, home_score, away_score}, home/away: {team_name, formation,
@@ -63,7 +63,7 @@ export async function openMatchDialog({ isNew = false, onSaved }) {
     wide: true,
     extraFoot: isNew ? '' : '<button type="button" class="ghost danger" id="mDelete">Delete match</button>',
     body: `<div class="form-grid">
-      <label class="full">Import lineup <span class="muted small">(optional · the scouting program's <span class="mono">…_lineup.json</span>: fills in the teams, date, score and both rosters with starters and substitutes)</span>
+      <label class="full">Import lineup <span class="muted small">(optional · Lens Data's <span class="mono">…_lineup.json</span>: fills in the teams, date, score and both rosters with starters and substitutes)</span>
         <input type="file" name="lineup" accept=".json,application/json"></label>
       <div class="full note-box" id="mLineup" hidden></div>
       <label class="full">Title<input name="title" value="${esc(m.title)}" placeholder="e.g. Persib Vs Dewa United (fills in Team A and Team B)"></label>

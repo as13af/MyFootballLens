@@ -1,6 +1,9 @@
+<p align="center"><img src="static/brand/logo-256.png" alt="MyFootballLens logo" width="160"></p>
+
 # MyFootballLens — lightweight football video analysis
 
-Local, single-analyst tagging tool for football coaches and analysts: tag a match, cut highlights, draw on frames, read the stats.
+A free tool for anyone curious about football: tag a match, cut highlights, draw on frames, read the stats.
+It runs on your own computer, for one person at a time.
 A small Python server (FastAPI, in `.venv`) plus a plain HTML/JS UI in your browser.
 The browser decodes the video on the GPU, and ffmpeg handles cutting and encoding in a separate low-priority process.
 The server idles at about 50 MB of RAM.
@@ -27,7 +30,7 @@ To update a git copy later, run `git pull` in the folder (your `data/` folder is
 ## Workflow
 
 1. **+ New match**: title, teams and colours, link the video (**Browse…**), and paste rosters one per line (`9 Jordan Smith ST`).
-   Or press **Import lineup** and pick the scouting program's `…_lineup.json`: it fills in the teams (home = Team A), date, competition, score and both rosters, starters first, then substitutes.
+   Or press **Import lineup** and pick the `…_lineup.json` from **Lens Data** (see [Getting match data](#getting-match-data)): it fills in the teams (home = Team A), date, competition, score and both rosters, starters first, then substitutes.
    Optionally add the **round / stage** (e.g. "Matchday 12") and the **final score**: they appear on the playlist's title cards, and the score in the report.
 2. Set the **2nd-half kick-off** (video time) so the match clock and the 1st/2nd-half stats are correct.
 3. **Tag**: press a code button's letter for Team A, or Shift+letter for Team B.
@@ -133,7 +136,6 @@ Each card sets the codec, size and frame rate for where the video is going:
 |---|---|---|---|
 | **WhatsApp (chat)** | H.264 | 720p · 30 fps | 9-10 MB |
 | **WhatsApp (document, HD)** | HEVC | 1080p · 30 fps | 20 MB (send it with Attach → Document so WhatsApp doesn't compress it) |
-| **monday.com** | H.264 | 720p · 30 fps | 12 MB (stays under monday's 500 MB per file) |
 | **YouTube** | H.264 | 1080p · the video's own frame rate | 60 MB at 30 fps, 85 MB at 60 fps (YouTube's recommended bitrates) |
 | **Archive (best quality)** | H.264 | the video's size and frame rate | about 115 MB at 1080p60 |
 | **Custom** | H.264 or HEVC | your choice | Small · Balanced · High · Best |
@@ -142,7 +144,7 @@ Each card sets the codec, size and frame rate for where the video is going:
   The change is remembered for that destination. **Reset to preset** undoes it.
 - **Size and time:** every card shows its file size and render time. The times come from a few-second test render on this PC when the dialog opens.
   While another export is rendering, the last measured speeds are shown instead, marked "?".
-- **Size limits:** a bar shows how close monday.com and WhatsApp documents are to their limit.
+- **Size limits:** a bar shows how close a WhatsApp document is to its 2 GB limit.
   Over the limit you get one-click fixes: **Switch to 30 fps**, **Lower to 720p** or **Fit to N MB** (lowers the bitrate just enough).
 - **Background / ⚡ Fast:**
   - **Background** renders at low priority, so you can keep tagging.
@@ -151,7 +153,7 @@ Each card sets the codec, size and frame rate for where the video is going:
 - **While it renders:**
   - The pill shows *% · elapsed · time left · done ≈ clock time*, and later exports show *queued · starts ≈*. The browser tab title shows the progress too.
   - The laptop won't go to sleep while an export runs.
-  - When it's done, you get a desktop notification and a toast with **Show file**, **Copy file** (paste straight into WhatsApp Desktop or monday.com) and a tip for that destination.
+  - When it's done, you get a desktop notification and a toast with **Show file**, **Copy file** (paste straight into WhatsApp Desktop or any chat) and a tip for that destination.
 - **File names** end with the destination, for example `Ilija Spasojevic Video Analysis · WhatsApp 20261019-120300.mp4`.
 
 **Data → Exports…** lists every file in `data/exports`: what it was made for, size, length, how long it took and when. Each file has these buttons:
@@ -212,10 +214,51 @@ Every drawing belongs to a player, or is **Shared**:
 - Two players can each have their own drawing on the same frame. While you draw for one, the other's are hidden.
 - In the **Drawings** tab, the **For** dropdown on each drawing changes its owner. Drawings made before this existed are shared.
 
-A playlist can belong to a player too (right-click it → **Edit…** → **Player**; pasted moments do this for you).
+A playlist can belong to a player too (right-click it → **Edit…** → **For**; pasted moments do this for you).
 A player's playlists share one **Review** and one **Player card** with photo, so you set them up once.
 A playlist that already had its own review or card before it belonged to the player keeps it.
 Exports of a player's clips are named after them, e.g. "Luke Vickery - Persijap Jepara Vs Persib Bandung", and the caption shows the player's name.
+
+## Team review
+
+A team review works like a player's moments, but the clips belong to the whole team and are grouped by **phase of play**:
+in possession, out of possession, attacking transition, defensive transition and set pieces.
+
+1. Write your notes under phase headings:
+
+   ```
+   Persebaya team review
+   In possession
+   Build-up through the 6 (12:40)
+   Switch of play to the far side (30:10)
+   Out of possession
+   Back line too high (33:10)
+   Set pieces
+   Near-post corner routine (1:02:30)
+   ```
+
+   A heading line is recognised when it starts with a phase name: *In possession*, *Out of possession*,
+   *Attacking transition* (or *Transition to attack*, *Counter-attack*), *Defensive transition* (or *Counter-press*),
+   *Set pieces*, or the short forms IP, OOP, AT, DT, SP.
+   Bullets, numbers, `#` and a trailing colon are fine. Every line under a heading gets that phase, until the next heading.
+2. **Paste timestamps…** and pick the team in **For** ("Persebaya · team moments"), not a player.
+   The preview shows each line's phase. Lines under no heading get the **Phase** chosen in the dialog (or none).
+   Each phase can go back to early in the match; only times out of order *within* a phase are highlighted.
+3. **Add clips** makes team moments and a team playlist ("Persebaya, Team review" unless your notes have a title line),
+   ordered by phase, then by time. Each clip's phase is the playlist's **Theme** column, where you can still change it.
+   Adding more notes to that playlist later slots them into their phase.
+
+In the **Moments** tab, the team appears at the top of its group ("Persebaya · team"), with a **Phase** column.
+
+**Drawings**: a drawing made on a team moment belongs to the team. You can also pick a team ("Persebaya · team")
+in the dropdown at the left of the drawing bar or in the Drawings tab. A team's drawing only shows on that team's team moments,
+not on its players' clips; a player's drawing doesn't show on team moments. Shared drawings show everywhere, as before.
+
+**Playlists**: right-click → **Edit…** → **For** can make any playlist a team's. A team's playlists share one **Review**.
+
+**Export**: a team playlist exports as "Persebaya - Team review - <match>". The intro card says *Team review*, and
+**Phase title cards** (on by default for a team playlist; 3 s each) put a card such as *In possession · 2 clips* in front of
+the first clip of each phase. Player playlists can use them too, once their clips have a theme.
 
 ## Animated drawings
 
@@ -360,6 +403,104 @@ How it sounds:
   ffmpeg -y -i "logo\2nd Logo_transparentadsa.png" -vf "format=rgba,scale=64:64:flags=lanczos" static\brand\favicon-64.png
   ```
 
+### Custom look
+
+Exports can use a look of your own instead, for your club, channel or team: black and white, in your fonts, with your logo.
+
+1. Put your fonts (`.otf` or `.ttf`) in a `fonts` folder next to `app` and `static`.
+2. Put your logos (PNG, white on a transparent background) in a `my_logo` folder.
+
+Neither folder is part of the repository, so your fonts and logos are never uploaded.
+In the export dialog, choose **Look → Custom**; your choice is remembered.
+It is the default as soon as the `fonts` folder has a font.
+
+What the fonts do:
+
+- **Headings font**: names, headlines, labels, ratings, and the caption line on clips (UPPERCASE).
+  This is your heaviest family.
+- **Text font**: subtitles, stats, bullets and the notes under the caption.
+  This is another sans family; with none, Inter is used.
+- **Quote font**: the story card paragraph and the review summary.
+  This is a serif family; with none, the text font is used.
+
+What the logos do:
+
+- The most compact logo goes bottom-right on every clip, white with a soft shadow.
+- The widest one goes on the black title, story, review and player cards.
+
+Colours:
+
+- Cards are black, with white and grey type.
+- Captions are a white chip with black type, with the notes underneath in a black box.
+- Team colours and the heatmap keep their colours, because they carry information.
+- Gold, silver and bronze ranks become white, light grey and grey.
+
+With the Custom look on, white is the first drawing colour.
+New text boxes start in the original font, whichever look is on.
+The text box has a **Font** list with Original and every font in the `fonts` folder, each name shown in its own font.
+**B** and **I** are greyed out when the chosen font has no real bold or italic, so the browser never fakes them.
+
+To choose the roles yourself, add `fonts/brand.json` (font family names, and file names from `my_logo`):
+
+```
+{"heading": "Oswald", "body": "Open Sans", "quote": "Lora",
+ "watermark": "badge.png", "card": "wordmark.png"}
+```
+
+Characters a font doesn't have are swapped in the captions: ✓ and ✗ are left out, and → becomes a dash.
+That way no empty boxes appear.
+The logos are prepared once into `my_logo/.cache`, and again whenever you replace a file.
+
+## Getting match data
+
+The lineup import, the heatmap animations and the player card read match files (JSON) made by **Lens Data**,
+a separate companion tool that is not part of this repository. Everything else in MyFootballLens works without it.
+
+If you'd like Lens Data, get in touch with me on GitHub: [@as13af](https://github.com/as13af).
+
+The files it makes, and where they go:
+- `…_lineup.json` → **+ New match → Import lineup** (teams, date, score and both rosters);
+- a player's `…_<event id>.json` (not the `_summary` one) → **Heatmap ↗**, and **Player card…** in a playlist.
+
+## Heatmap animations
+
+Click **Heatmap ↗** in the top bar. It opens the heatmap page in a new tab. There you load a player's match JSON from
+Lens Data (the `…_<event id>.json` file, not the `_summary` one) and get an animated heatmap clip for highlight videos.
+
+- **What it shows**:
+  1. The title and stat strip rise in.
+  2. The heat blooms from the player's own goal toward the attacking end.
+  3. The player's passes, carries, dribbles, defensive actions and shots are drawn one group at a time, in the colours of Lens Data's action maps.
+  4. Key moments slow down, pulse and get a caption: the assist, key passes, and shots with their minute and xG.
+  5. The share of touches per third and per channel (left, centre, right) counts up.
+  6. The heat glows gently on the end hold.
+
+  The file holds no times for passes or touches, so the order is staged. Only shots have a real minute.
+  Files without pass data still give a clip with the heat and the shots.
+- **Live controls**:
+  - Heat: spread, intensity, faint cut-off, opacity and colours.
+  - Motion: length, frame rate, end hold, glow, key-moment slow-down, easing and replay order.
+  - Layers: switch each one on or off.
+  - Pitch & colours: background, line colour and opacity, attack to the left, mirror top ↔ bottom.
+
+  Space plays and pauses, and the slider scrubs. The look matches heatmap.py: the same colours and the same σ=4 blur.
+- **Sizes**: 16:9 1920×1080, 1:1 1080×1080 (horizontal pitch), 9:16 1080×1920 and 4:5 1080×1350 (vertical pitch, attacking upward).
+- **Outputs**, saved to `data/exports/heatmaps/` (**Open folder**):
+
+  | Output | What it is | Use it in |
+  |---|---|---|
+  | MP4 (pitch + heat) | H.264, constant frame rate, BT.709, a keyframe every second | Any editor or player |
+  | Green-screen MP4 | Over chroma green | CapCut *Chroma key*, Premiere *Ultra Key* |
+  | Alpha MOV | ProRes 4444 with real transparency | Premiere Pro, DaVinci Resolve, Final Cut |
+  | PNG sequence (ZIP) | Transparent frames | Anything that imports an image sequence |
+
+  Every overlay output (green, alpha, PNG) is written twice, **with** and **without** pitch lines.
+  An 8 s alpha MOV at 1080p60 is about 250 MB, and each PNG ZIP is about 350 MB.
+- **Presets**: save your settings under a name (they are stored in `data/heatmap_presets.json`).
+  The page also remembers the last settings and the last file you loaded.
+- The browser draws every frame and ffmpeg encodes it, so no new Python packages are needed.
+  An 8 s 1080p60 clip takes about a minute to draw. Encoding takes from a few seconds (MP4) to about a minute (all outputs).
+
 ## Keyboard
 
 | Key | Action |
@@ -380,6 +521,7 @@ How it sounds:
 ## Keeping it light
 
 - **Long, 4K or odd-codec files**: Match settings → **Create 720p proxy**. Playback then uses the proxy, which has a keyframe every second for instant seeking, while exports still use the original file.
+- **Stutters on seek, clip jumps or frame steps at full quality**: many broadcast and YouTube downloads have a keyframe only every 5–6 s. Double-click `prepare.bat` to open the *Prepare match videos* window, click **Add videos…**, then **Start**. The window shows progress, time left and a full log, and **Stop** removes the unfinished file. You can also drag videos onto `prepare.bat` to put them in the list, or skip the window with `python prepare.py "a.mp4" "b.mp4"`. It writes `a - fixed.mp4` next to each file, at the same resolution, with a keyframe every second and the index at the start. Then open the `- fixed` file in the app. Options: `--height 720`, `--quality 23` (lower = better and bigger; default 25), `--force`.
 - To use a separate data folder (for testing, or a second workspace), set `VAT_DATA_DIR` before starting, e.g. `set VAT_DATA_DIR=D:\analysis-2027` then run `start.bat`.
 - Videos are linked by path, never copied. If you move a file, re-link it in Match settings.
 - Everything lives in `data/`:
@@ -391,14 +533,18 @@ How it sounds:
 
 ```
 run.py / start.bat      launcher (picks a free port, opens the browser)
+prepare.bat / .py       re-encodes match videos for smooth seeking (see Keeping it light)
 app/main.py             JSON API, video streaming (HTTP Range), report route
 app/db.py               SQLite schema, backups, helpers
 app/export.py           ffmpeg jobs: highlight export, proxies, encoder detection
+app/heatmap.py          heatmap animation clips: frame upload, encodes, presets
 app/stats.py            matrix, possession, xG-lite, momentum, positions()
 app/report.py           printable report (inline SVG)
 app/sportscode_xml.py   XML import/export
 app/plugins/            reserved for a future OpenCV/YOLO tracker (see docstring)
-static/                 index.html, css, js modules (no build step)
+app/addons/             loader for your own local add-ons; the add-ons themselves and static/addons/ aren't uploaded
+static/                 index.html, heatmap.html, css, js modules (no build step)
+tests/                  python -m unittest tests.test_heatmap, then tests.test_team (one at a time; each uses a temporary VAT_DATA_DIR)
 ```
 
 ## Future: computer vision

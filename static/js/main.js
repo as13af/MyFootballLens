@@ -291,6 +291,7 @@ $('#tHalves').onclick = async (e) => {
 on('match', paintHalves);
 
 // ---------------- top-bar actions ----------------
+$('#btnHeatmap').onclick = () => window.open('/heatmap', '_blank');
 $('#btnReport').onclick = () => S.match ? window.open(`/report/${S.match.id}`, '_blank') : toast('Create a match first', { error: true });
 
 $('.menu-items').onclick = async (e) => {

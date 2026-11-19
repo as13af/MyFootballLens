@@ -1,11 +1,14 @@
 // Playlists: collect clips, mark and sort them, write a review, play back-to-back, export one MP4.
 import { api } from './api.js';
-import { S, on, emit, tagById, codeColor, teamName, teamColor, playerById, playerLabel, playerName, tagClock, tagClockStr, halfOf, filteredTags, drawingFor, exportName } from './state.js';
+import { S, on, emit, tagById, codeColor, teamName, teamColor, playerById, playerLabel, playerName, tagClock, tagClockStr, halfOf, filteredTags, drawingFor, exportName,
+  ownerOf, ownerFields, THEMES } from './state.js';
 import { playSequence } from './player.js';
 import { select } from './tags.js';
 import { track, systemInfo, askNotify } from './jobs.js';
 import { mountTargets } from './exportopts.js';
 import { renderCards, renderStory, reviewText, canvas, fontsReady } from './cards.js';
+import { B, brandReady, look, setLook, brandSummary } from './brand.js';
+import { exportExtras } from './addons.js';
 import { MAX_STATS, BUILD, normalize, sourceLine, statLabel, loadPhoto, drawPlayerCard, uploadPlayerFrames } from './playercard.js';
 import { $, esc, dialog, toast, errToast, confirmBox, keepScroll, debounce, isTyping, popMenu } from './ui.js';
 
@@ -14,10 +17,6 @@ let currentId = null;
 let ticked = new Set();   // tag ids of the clips ticked in the open playlist, for Copy
 let clipboard = null;     // copied clips: {matchId, from, items: [{tag_id, note, verdict, theme, better}]}
 
-// The four moments of the game plus set pieces.
-const THEMES = [['ip', 'IP', 'In possession'], ['oop', 'OOP', 'Out of possession'],
-  ['at', 'AT', 'Attacking transition (defence → attack)'], ['dt', 'DT', 'Defensive transition (attack → defence)'],
-  ['sp', 'SP', 'Set piece']];
 const VERDICT = { '+': ['✓', 'Good — click to mark as needs work'], '-': ['✗', 'Needs work — click to clear'], '': ['·', 'Not marked — click to mark as good'] };
 const NEXT_VERDICT = { '': '+', '+': '-', '-': '' };
 // Auto-mark guesses: coaching-point wording wins over praise ("good run, but should've…" = needs work).
@@ -54,11 +53,13 @@ function save(pl, extra = {}) {
 /** Save a review / player card; when it's the one the player's playlists share, refresh them all. */
 const saveShared = (pl, extra, shared) => save(pl, extra).then(() => (shared ? loadPlaylists() : null));
 
-/** Add clips to `pl` in video order: each goes in front of the first later clip (and the story cards just before it). */
-export async function mergeClips(pl, items) {
+/** Add clips to `pl` in video order: each goes in front of the first later clip (and the story cards just before it).
+ *  `byTheme`: in phase order first (In possession, Out of possession, …), then video order within a phase. */
+export async function mergeClips(pl, items, { byTheme = false } = {}) {
   const at = (id) => { const t = tagById(id); return t ? t.moment ?? t.start : Infinity; };
+  const later = (x, it) => (byTheme ? themeRank(x.theme) - themeRank(it.theme) : 0) || at(x.tag_id) - at(it.tag_id);
   for (const it of items) {
-    let i = pl.items.findIndex((x) => !x.card && at(x.tag_id) > at(it.tag_id));
+    let i = pl.items.findIndex((x) => !x.card && later(x, it) > 0);
     if (i < 0) i = pl.items.length;
     while (i > 0 && pl.items[i - 1].card) i--;
     pl.items.splice(i, 0, { note: '', verdict: '', theme: '', better: '', ...it });
@@ -66,19 +67,23 @@ export async function mergeClips(pl, items) {
   await save(pl);
 }
 
-const playerOptions = (pick) => ['A', 'B'].map((k) => {
+/** Each team, then its players; values are owner keys ('tA', 'p12'). */
+const ownerOptions = (pick) => ['A', 'B'].map((k) => {
   const ps = (S.match?.players || []).filter((p) => p.team === k);
-  return ps.length ? `<optgroup label="${esc(teamName(k))}">${ps.map((p) => `<option value="${p.id}" ${p.id === pick ? 'selected' : ''}>${esc(playerLabel(p))}</option>`).join('')}</optgroup>` : '';
+  const o = (v, label) => `<option value="${v}" ${v === pick ? 'selected' : ''}>${label}</option>`;
+  return `<optgroup label="${esc(teamName(k))}">${o(`t${k}`, `${esc(teamName(k))} · team review`)}${ps.map((p) => o(`p${p.id}`, esc(playerLabel(p)))).join('')}</optgroup>`;
 }).join('');
 
 /** One line for the review / player card dialogs: whose they are. */
 function sharedNote(pl, what) {
-  const p = playerById(pl.player_id);
-  if (!p) return '';
+  const k = ownerOf(pl);
+  if (!k) return '';
+  const who = k[0] === 't' ? teamName(k[1]) : playerName(playerById(pl.player_id));
+  if (k[0] === 't' && what !== 'review') return '';
   const shared = what === 'review' ? pl.review_shared : pl.card_shared;
   return `<p class="full muted small" style="margin:0">${shared
-    ? `${esc(playerName(p))}'s ${what}: every playlist of ${esc(playerName(p))} in this match shows this one.`
-    : `This playlist keeps its own ${what} (set up before it belonged to ${esc(playerName(p))}).`}</p>`;
+    ? `${esc(who)}'s ${what}: every ${k[0] === 't' ? 'team review ' : ''}playlist of ${esc(who)} in this match shows this one.`
+    : `This playlist keeps its own ${what} (set up before it belonged to ${esc(who)}).`}</p>`;
 }
 
 /** New playlist at the end of the list; `extra` = {review, notes}. `open: false` keeps the current one open. */
@@ -105,16 +110,16 @@ function editDialog(pl) {
     body: `<div class="form-grid">
       <label class="full">Name <span class="muted small">(the part before the first comma is the player's name on the title cards)</span>
         <input name="name" value="${esc(pl.name)}" required></label>
-      <label class="full">Player <span class="muted small">(whose playlist it is · a player's playlists share one review and player card)</span>
-        <select name="player"><option value="">Nobody</option>${playerOptions(pl.player_id)}</select></label>
+      <label class="full">For <span class="muted small">(a player's playlists share one review and player card · a team's playlists are a team review and share one review)</span>
+        <select name="player"><option value="">Nobody</option>${ownerOptions(ownerOf(pl))}</select></label>
       <label class="full">Notes <span class="muted small">(for you: what it's for, who it's for · not in exports)</span>
         <textarea name="notes" rows="4" placeholder="e.g. For Thursday's meeting with Kadek">${esc(pl.notes || '')}</textarea></label>
     </div>`,
     onOpen: (dlg) => dlg.querySelector('[name=name]').select(),
     onSubmit: (form) => {
       pl.name = form.name.value.trim() || 'Playlist'; pl.notes = form.notes.value.trim();
-      const pid = +form.player.value || null;
-      return save(pl, pid !== (pl.player_id ?? null) ? { player_id: pid } : {});
+      const k = form.player.value;
+      return save(pl, k !== ownerOf(pl) ? ownerFields(k) : {});
     },
   });
 }
@@ -122,7 +127,7 @@ function editDialog(pl) {
 /** Full copy (clips with their notes and marks, story cards, review, notes) placed right after the original. */
 async function duplicate(pl) {
   const copy = await createPlaylist(`${pl.name} (copy)`, structuredClone(pl.items),
-    { review: pl.review_shared ? {} : pl.review || {}, notes: pl.notes || '', player_id: pl.player_id });
+    { review: pl.review_shared ? {} : pl.review || {}, notes: pl.notes || '', ...ownerFields(ownerOf(pl)) });
   S.playlists = S.playlists.filter((p) => p !== copy);
   S.playlists.splice(S.playlists.indexOf(pl) + 1, 0, copy);
   await saveOrder();
@@ -353,7 +358,7 @@ function reviewDialog(pl) {
 
 // ---------- player card ----------
 
-/** The closing player card: import the scouting program's match JSON, pick up to six stats, add a photo. */
+/** The closing player card: import Lens Data's match JSON, pick up to six stats, add a photo. */
 function playerCardDialog(pl) {
   const pc = structuredClone(pl.player_card?.source ? pl.player_card : { source: null, stats: [], flip: false });
   let photoUrl;   // undefined = the saved photo; null = removed; else an object URL of a newly picked file
@@ -402,7 +407,7 @@ function playerCardDialog(pl) {
     title: `Player card — ${pl.name}`, okLabel: 'Save player card', wide: true,
     body: `<div class="rv-grid"><div class="form-grid pc-form">
       ${sharedNote(pl, 'player card')}
-      <label class="full">Match stats <span class="muted small">(the JSON from the scouting program: stats, team ranks and heatmap)</span>
+      <label class="full">Match stats <span class="muted small">(the JSON from Lens Data: stats, team ranks and heatmap)</span>
         <input type="file" name="json" accept=".json,application/json"></label>
       <p class="full pc-src small">${pc.source ? esc(sourceLine(pc.source)) : '<span class="muted">Nothing imported yet</span>'}</p>
       <label class="full">Full-body photo <span class="muted small">(PNG with the background removed works best; edges fade into the card)</span>
@@ -553,7 +558,9 @@ function render() {
     </div>
     <div class="pl-main">${pl ? `
       <div class="pl-head">
-        <div class="pl-title" title="Right-click to edit, duplicate or delete"><b>${esc(pl.name)}</b>${playerById(pl.player_id)
+        <div class="pl-title" title="Right-click to edit, duplicate or delete"><b>${esc(pl.name)}</b>${pl.team && !pl.player_id
+          ? `<span class="small" style="color:${esc(teamColor(pl.team))}">${esc(teamName(pl.team))} · team review</span>`
+          : playerById(pl.player_id)
           ? `<span class="small" style="color:${esc(teamColor(playerById(pl.player_id).team))}">${esc(playerLabel(playerById(pl.player_id)))}'s playlist</span>` : ''}${pl.notes ? `<span class="muted small">${esc(pl.notes)}</span>` : ''}</div>
         <span class="spacer"></span>
         ${nTicked ? `<span class="muted small">${nTicked} ticked:</span>
@@ -659,7 +666,7 @@ function wire(pl, items, nTicked) {
   // Buttons and selects keep focus after a click, and the panel doesn't re-render while it holds focus: blur first.
   $('#plSort').onchange = (e) => { e.target.blur(); if (e.target.value) sortItems(pl, e.target.value).catch(errToast); };
   $('#plAuto').onclick = (e) => { e.currentTarget.blur(); autoMark(pl)?.catch(errToast); };
-  $('#plExport').onclick = () => exportDialog(items.map((it) => it.tag.id), exportName(pl.player_id, pl.name),
+  $('#plExport').onclick = () => exportDialog(items.map((it) => it.tag.id), exportName(ownerOf(pl), pl.name),
     Object.fromEntries(items.filter((it) => it.note).map((it) => [it.tag.id, it.note])), playlistExtras(pl));
   $('#plReview').onclick = (e) => { e.currentTarget.blur(); reviewDialog(pl); };
   $('#plStory').onclick = (e) => { e.currentTarget.blur(); storyDialog(pl); };
@@ -730,10 +737,20 @@ function musicField(tracks, nDraw, cards) {
       ${opt('quiet', 'Quiet', under)}${opt('medium', 'Medium', under)}</select></label>`;
 }
 
+/** Look of the video: Custom (black & white in your own fonts, your logo) or MyFootballLens. Remembered. */
+function lookField() {
+  const cur = look();
+  const opt = (v, label) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${esc(label)}</option>`;
+  const hint = B.available ? `cards, captions and logo · ${esc(brandSummary())}` : 'put your fonts in the fonts folder to use the Custom look';
+  return `<label class="full">Look <span class="muted small">(${hint})</span>
+    <select name="look" ${B.available ? '' : 'disabled'}>${opt('custom', 'Custom — your fonts & logo')}${opt('mfl', 'MyFootballLens — navy')}</select></label>`;
+}
+const logoLabel = (lk) => `Add ${lk === 'custom' ? 'your' : 'MyFootballLens'} logo (bottom-right)`;
+
 /** Export dialog shared by playlists, moments, the tag list and the inspector.
  *  `extra` (from playlists): {better, verdicts} by tag id, and the `playlist` whose title cards can be added. */
 export async function exportDialog(tagIds, defaultName, clipNotes = {}, extra = {}) {
-  const [info, music] = await Promise.all([systemInfo().catch(() => ({})), api.get('/api/music').catch(() => ({ tracks: [] }))]);
+  const [info, music] = await Promise.all([systemInfo().catch(() => ({})), api.get('/api/music').catch(() => ({ tracks: [] })), brandReady]);
   if (!info.ffmpeg) { toast('ffmpeg not found on PATH — export is unavailable', { error: true }); return; }
   if (!S.match.video_exists) { toast('Link the match video first (Match settings)', { error: true }); return; }
   const { better = {}, verdicts = {}, playlist = null } = extra;
@@ -750,9 +767,25 @@ export async function exportDialog(tagIds, defaultName, clipNotes = {}, extra = 
   const stories = (playlist?.items || []).flatMap((it, i) => (it.card
     ? [{ card: it.card, before: playlist.items.slice(i + 1).find((x) => !x.card && ids.includes(x.tag_id))?.tag_id ?? null }] : []));
   const storySecs = stories.reduce((s, x) => s + +x.card.dur, 0);
+  // Phase title cards: one in front of the first clip of each phase ("In possession", …), in the export's order.
+  const themeOf = new Map((playlist?.items || []).filter((it) => !it.card && it.theme).map((it) => [it.tag_id, it.theme]));
+  const phaseCards = [];
+  ids.forEach((id, i) => {
+    const k = themeOf.get(id);
+    if (!k || (i && themeOf.get(ids[i - 1]) === k)) return;
+    let n = 0;
+    for (let j = i; j < ids.length && themeOf.get(ids[j]) === k; j++) n++;
+    phaseCards.push({ card: { label: 'Phase of play', headline: THEMES.find((x) => x[0] === k)[3], body: `${n} clip${n === 1 ? '' : 's'}` }, before: id });
+  });
+  const isTeam = !!playlist?.team && !playlist.player_id;
+  const extras = playlist ? await exportExtras({ playlist, isTeam, ids }) : [];   // local add-ons' own cards
   const cardsHtml = playlist ? `
-      <label class="check"><input type="checkbox" name="intro" checked> Intro card (player · role · match)
+      <label class="check"><input type="checkbox" name="intro" checked> Intro card (${isTeam ? 'team review' : 'player · role'} · match)
         <input type="number" name="intro_dur" value="4" min="2" max="30" step="1" class="secs"> s</label>
+      ${extras.map((x) => x.html || '').join('')}
+      <label class="check"><input type="checkbox" name="phases" ${phaseCards.length ? (isTeam ? 'checked' : '') : 'disabled'}> Phase title cards (${phaseCards.length
+        ? `${phaseCards.length}: ${phaseCards.map((x) => esc(x.card.headline)).join(', ')}` : 'set a phase on the clips first'})
+        <input type="number" name="phase_dur" value="3" min="2" max="30" step="1" class="secs"> s</label>
       <label class="check"><input type="checkbox" name="story" ${stories.length ? 'checked' : 'disabled'}> Story cards (${stories.length}${stories.length ? ` · ${+storySecs.toFixed(1)} s in total, each with its own seconds` : ': add them with + Story card in the playlist'})</label>
       <label class="check"><input type="checkbox" name="outro" ${hasReview ? 'checked' : 'disabled'}> Closing review card ${hasReview ? '' : '<span class="muted small">(write a review in the playlist first)</span>'}
         <input type="number" name="outro_dur" value="12" min="2" max="30" step="1" class="secs"> s</label>
@@ -767,12 +800,13 @@ export async function exportDialog(tagIds, defaultName, clipNotes = {}, extra = 
       <label class="full">File name<input name="name" value="${esc(defaultName)}" required></label>
       <div class="full"><div class="xp-head">Where is it going? <span class="muted small">Tick one or more · each becomes its own file, rendered one after another</span></div>
         <div data-xp><p class="muted small">Loading destinations…</p></div></div>
+      ${lookField()}
       <label class="check"><input type="checkbox" name="captions" checked> Captions (${playlist ? 'verdict · ' : ''}time · event · team · player · labels)</label>
       <label class="check"><input type="checkbox" name="show_notes" ${nNotes ? 'checked' : 'disabled'}> Notes under the caption (${nNotes} clip${nNotes === 1 ? ' has' : 's have'} one; a note and its better option wrap to 2 lines each)</label>
       <label class="check"><input type="checkbox" name="drawings" checked> Freeze-frame drawings (${nDraw} in these clips)</label>
       ${cardsHtml}
       ${musicField(music.tracks, nDraw, !!playlist)}
-      <label class="check"><input type="checkbox" name="logo" checked> Add MyFootballLens logo (bottom-right)</label>
+      <label class="check"><input type="checkbox" name="logo" checked> <span data-logo>${logoLabel(look())}</span></label>
       <p class="full note-box">Frame-accurate re-encode (${esc(info.encoders?.h264 || '?')} / ${esc(info.encoders?.hevc || '?')}).
         Sizes and times are estimates measured on this PC. Files go to <span class="mono">data/exports</span>; find them later under Data → Exports….</p>
     </div>`,
@@ -785,7 +819,8 @@ export async function exportDialog(tagIds, defaultName, clipNotes = {}, extra = 
         const on = (k) => fd.get(k) === 'on';
         const freezes = on('drawings') ? inClips : [];
         const cards = [on('intro') && +fd.get('intro_dur'), on('outro') && +fd.get('outro_dur'),
-          on('player') && +fd.get('player_dur'), ...(on('story') ? stories.map((x) => +x.card.dur) : [])].filter((x) => x > 0);
+          on('player') && +fd.get('player_dur'), ...(on('story') ? stories.map((x) => +x.card.dur) : []),
+          ...(on('phases') ? phaseCards.map(() => +fd.get('phase_dur') || 3) : []), ...extras.flatMap((x) => x.seconds?.(fd) || [])].filter((x) => x > 0);
         return { span: clipSecs, still: freezes.reduce((s, d) => s + Math.max(0.5, +d.hold || 3), 0) + cards.reduce((s, x) => s + x, 0),
           segs: ids.length + 3 * freezes.length + cards.length };   // a freeze = grab the frame, the freeze, the rest of the clip
       };
@@ -794,7 +829,10 @@ export async function exportDialog(tagIds, defaultName, clipNotes = {}, extra = 
           { match_id: S.match.id, at: longest ? Math.max(0, (longest.start + longest.end) / 2 - 3) : 0 }, work());
       } catch (err) { dlg.querySelector('[data-xp]').innerHTML = `<p class="err">${esc(err.message || err)}</p>`; return; }
       const update = () => targets.setWork(work());
-      form.addEventListener('input', update);
+      form.look.addEventListener('change', () => { dlg.querySelector('[data-logo]').textContent = logoLabel(form.look.value); });
+      // Not for the destination cards: a <select> fires `input` before `change`, and re-rendering the panel then
+      // would replace the dropdown before its `change` reaches exportopts.js, so the choice would be lost.
+      form.addEventListener('input', (e) => { if (!e.target.closest('[data-xp]')) update(); });
       form.addEventListener('change', (e) => { if (!e.target.closest('[data-xp]')) update(); });
     },
     onSubmit: async (form) => {
@@ -803,6 +841,8 @@ export async function exportDialog(tagIds, defaultName, clipNotes = {}, extra = 
       if (!tgts.length) { toast('Tick at least one destination', { error: true }); return false; }
       askNotify();
       const fd = new FormData(form);
+      const lk = form.look.disabled ? 'mfl' : fd.get('look');
+      if (!form.look.disabled) setLook(lk);   // the cards below render in the chosen look
       if (!form.music.disabled) {
         try { localStorage.setItem(MUSIC_KEY, fd.get('music')); localStorage.setItem(UNDER_KEY, fd.get('music_under')); } catch { /* not remembered */ }
       }
@@ -811,6 +851,11 @@ export async function exportDialog(tagIds, defaultName, clipNotes = {}, extra = 
         const png = await renderCards(playlist);
         if (fd.get('intro') === 'on') cards.push({ pos: 'intro', png: png.intro, dur: +fd.get('intro_dur') || 4 });
         if (fd.get('outro') === 'on' && png.outro) cards.push({ pos: 'outro', png: png.outro, dur: +fd.get('outro_dur') || 12 });
+      }
+      for (const x of extras) cards.push(...((await x.cards?.(fd)) || []));   // after the intro, before the phase cards
+      if (fd.get('phases') === 'on') {   // before the story cards placed in front of the same clip
+        const dur = Math.max(2, Math.min(30, +fd.get('phase_dur') || 3));
+        for (const s of phaseCards) cards.push({ pos: 'story', png: await renderStory(playlist, s.card), dur, before: s.before });
       }
       if (fd.get('story') === 'on') {
         for (const s of stories) cards.push({ pos: 'story', png: await renderStory(playlist, s.card), dur: s.card.dur, before: s.before });
@@ -823,7 +868,7 @@ export async function exportDialog(tagIds, defaultName, clipNotes = {}, extra = 
       const jobs = await api.post('/api/export', {
         match_id: S.match.id, tag_ids: ids, name: fd.get('name'), targets: tgts, fast: targets.fast(),
         captions: fd.get('captions') === 'on', show_notes: fd.get('show_notes') === 'on', drawings: fd.get('drawings') === 'on', logo: fd.get('logo') === 'on', notes: clipNotes,
-        better, verdicts, cards, playlist_id: playlist?.id,
+        better, verdicts, cards, playlist_id: playlist?.id, look: lk,
         music: form.music.disabled ? '' : fd.get('music') || '',
         music_under: form.music.disabled ? '' : fd.get('music_under') || '',
       });

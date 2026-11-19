@@ -12,7 +12,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import db, export, report, sportscode_xml, stats
+from . import addons, brand, db, export, heatmap, report, sportscode_xml, stats
 
 STATIC = db.ROOT / "static"
 app = FastAPI(title="MyFootballLens", docs_url=None, redoc_url=None, openapi_url=None)
@@ -49,7 +49,21 @@ def index():
     return FileResponse(STATIC / "index.html")
 
 
+@app.get("/heatmap")
+def heatmap_page():
+    return FileResponse(STATIC / "heatmap.html", headers={"Cache-Control": "no-cache"})
+
+
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+# Local add-ons (app/addons/, static/addons/; kept out of git): their API routes, and their browser modules.
+for _router in addons.routers():
+    app.include_router(_router)
+
+
+@app.get("/api/addons")
+def list_addons():
+    return {"scripts": addons.scripts()}
 
 
 # ---------------- system ----------------
@@ -66,6 +80,34 @@ def music():
     return {"tracks": export.music_tracks()}
 
 
+# ---------------- custom look (fonts/ and my_logo/, kept out of git) ----------------
+@app.get("/api/brand")
+def brand_info():
+    return brand.info()
+
+
+@app.get("/api/brand/font/{name}")
+def brand_font(name: str):
+    try:
+        p = brand.font_file(name)
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except FileNotFoundError:
+        raise HTTPException(404, "Font not found")
+    return FileResponse(p, media_type="font/otf" if p.suffix.lower() == ".otf" else "font/ttf")
+
+
+@app.get("/api/brand/logo/{role}")
+def brand_logo(role: str):
+    try:
+        p = brand.logo(role) if role in ("watermark", "card") else None
+    except RuntimeError as e:
+        raise HTTPException(500, str(e))
+    if not p:
+        raise HTTPException(404, "No custom logo")
+    return FileResponse(p, media_type="image/png")
+
+
 PICKER = r"""
 import sys, tkinter as tk
 from tkinter import filedialog
@@ -74,14 +116,16 @@ kind = sys.argv[1]
 types = {'video': [('Video', '*.mp4 *.mov *.mkv *.m4v *.avi *.webm *.mts *.ts'), ('All files', '*.*')],
          'xml': [('XML', '*.xml'), ('All files', '*.*')]}.get(kind, [('All files', '*.*')])
 p = filedialog.askopenfilename(title='Select file', filetypes=types)
-sys.stdout.write(p or '')
+sys.stdout.buffer.write((p or '').encode('utf-8'))
 """
 
 
 @app.get("/api/pick-file")
 def pick_file(kind: str = "video"):
     # Separate process: Tk never loads into the server, and the dialog can't block it.
-    r = subprocess.run([sys.executable, "-c", PICKER, kind], capture_output=True, text=True, timeout=600)
+    # UTF-8 both ways: the Windows default code page mangles emoji/™ in file names into a path that doesn't exist.
+    r = subprocess.run([sys.executable, "-c", PICKER, kind], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=600)
     return {"path": r.stdout.strip() or None}
 
 
@@ -174,6 +218,7 @@ def delete_match(mid: int):
         _remove_playlist_files(pid)
     for pid in players:
         _remove_player_files(pid)
+    addons.match_deleted(mid)
     return {"ok": True}
 
 
@@ -188,6 +233,30 @@ def _player_id(c, mid, v):
     if not c.execute("SELECT 1 FROM players WHERE id=? AND match_id=?", (v, mid)).fetchone():
         raise HTTPException(400, "That player isn't in this match")
     return v
+
+
+def _team(v):
+    """A team from a request body: None, or 'A' / 'B'."""
+    if v in (None, ""):
+        return None
+    if v not in ("A", "B"):
+        raise HTTPException(400, "Team must be A or B")
+    return v
+
+
+def _owner(c, mid, body, row=None) -> tuple:
+    """(player_id, team) for a drawing or playlist: a player's, a team's, or neither (shared / nobody's).
+    Only the keys present in `body` change; setting one owner clears the other."""
+    pid, team = (row or {}).get("player_id"), (row or {}).get("team")
+    if "player_id" in body:
+        pid = _player_id(c, mid, body["player_id"])
+        if pid is not None:
+            team = None
+    if "team" in body:
+        team = _team(body["team"])
+        if team is not None:
+            pid = None
+    return pid, team
 
 
 @app.put("/api/matches/{mid}/players")
@@ -256,7 +325,7 @@ def clear_proxy(mid: int):
 
 # ---------------- tags ----------------
 TAG_FIELDS = ("code", "team", "start", "end", "player_id", "x", "y", "x2", "y2", "note", "source", "live_half",
-              "synced", "moment")
+              "synced", "moment", "for_team")
 
 
 @app.get("/api/matches/{mid}/tags")
@@ -353,7 +422,7 @@ def _thumb(did) -> Path:
 
 
 def _drawing_out(c, did):
-    d = db.one(c.execute("SELECT id, match_id, t, hold, shapes, reveal, end_t, player_id FROM drawings WHERE id=?", (did,)))
+    d = db.one(c.execute("SELECT id, match_id, t, hold, shapes, reveal, end_t, player_id, team FROM drawings WHERE id=?", (did,)))
     if d:
         d["has_thumb"] = _thumb(did).exists()
     return d
@@ -385,7 +454,7 @@ def _end_t(t, v):
 @app.get("/api/matches/{mid}/drawings")
 def list_drawings(mid: int):
     with db.conn() as c:
-        out = db.rows(c.execute("SELECT id, match_id, t, hold, shapes, reveal, end_t, player_id FROM drawings "
+        out = db.rows(c.execute("SELECT id, match_id, t, hold, shapes, reveal, end_t, player_id, team FROM drawings "
                                 "WHERE match_id=? AND deleted_at IS NULL ORDER BY t", (mid,)))
     for d in out:
         d["has_thumb"] = _thumb(d["id"]).exists()
@@ -397,10 +466,11 @@ def create_drawing(mid: int, body: dict = Body(...)):
     with db.conn() as c:
         _match(c, mid)
         t = float(body["t"])
-        did = c.execute("INSERT INTO drawings(match_id, t, hold, shapes, reveal, end_t, player_id) VALUES (?,?,?,?,?,?,?)",
+        did = c.execute("INSERT INTO drawings(match_id, t, hold, shapes, reveal, end_t, player_id, team) "
+                        "VALUES (?,?,?,?,?,?,?,?)",
                         (mid, t, float(body.get("hold") or 3), body.get("shapes") or "[]",
                          1 if body.get("reveal") else 0, _end_t(t, body.get("end_t")),
-                         _player_id(c, mid, body.get("player_id")))).lastrowid
+                         *_owner(c, mid, body))).lastrowid
         _save_drawing_files(c, did, body)
         return _drawing_out(c, did)
 
@@ -424,8 +494,8 @@ def update_drawing(did: int, body: dict = Body(...)):
         c.execute("UPDATE drawings SET t=?, hold=?, shapes=?, reveal=?, end_t=? WHERE id=?",
                   (t, float(body.get("hold", d["hold"])), body.get("shapes", d["shapes"]),
                    (1 if body["reveal"] else 0) if "reveal" in body else d["reveal"], end_t, did))
-        if "player_id" in body:
-            c.execute("UPDATE drawings SET player_id=? WHERE id=?", (_player_id(c, d["match_id"], body["player_id"]), did))
+        if "player_id" in body or "team" in body:
+            c.execute("UPDATE drawings SET player_id=?, team=? WHERE id=?", (*_owner(c, d["match_id"], body, d), did))
         if "shapes" in body:  # old animation frames no longer match; the client uploads new ones if it animates
             export.remove_anims(did)
         _save_drawing_files(c, did, body)
@@ -511,7 +581,7 @@ def delete_drawings(mid: int, body: dict = Body(...)):
 def drawing_bin(mid: int):
     with db.conn() as c:
         _match(c, mid)
-        out = db.rows(c.execute("SELECT id, match_id, t, hold, shapes, reveal, end_t, player_id, deleted_at FROM drawings "
+        out = db.rows(c.execute("SELECT id, match_id, t, hold, shapes, reveal, end_t, player_id, team, deleted_at FROM drawings "
                                 "WHERE match_id=? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC, t", (mid,)))
     for d in out:
         d["has_thumb"] = _thumb(d["id"]).exists()
@@ -564,10 +634,18 @@ def _json(v) -> dict:
 
 def _shares(p) -> tuple[bool, bool]:
     """Does playlist row `p` use its player's review / player card (with photo)? A player's playlist does,
-    unless it has its own (playlists set up before they belonged to a player keep theirs)."""
+    unless it has its own (playlists set up before they belonged to a player keep theirs).
+    A team's playlist shares its team's review the same way; the player card stays its own."""
+    if p.get("team") and not p.get("player_id"):
+        return not p.get("review"), False
     if not p.get("player_id"):
         return False, False
     return not p.get("review"), not p.get("player_card") and not _photo(p["id"])
+
+
+def _set_team_review(c, p, value):
+    c.execute("INSERT OR IGNORE INTO team_profiles(match_id, team) VALUES (?,?)", (p["match_id"], p["team"]))
+    c.execute("UPDATE team_profiles SET review=? WHERE match_id=? AND team=?", (value, p["match_id"], p["team"]))
 
 
 def _set_profile(c, player_id, col, value):
@@ -579,9 +657,10 @@ def _playlists(c, mid):
     pls = db.rows(c.execute("SELECT * FROM playlists WHERE match_id=? ORDER BY sort, id", (mid,)))
     profiles = {r["player_id"]: r for r in db.rows(c.execute(
         "SELECT f.* FROM player_profiles f JOIN players p ON p.id=f.player_id WHERE p.match_id=?", (mid,)))}
+    teams = {r["team"]: r for r in db.rows(c.execute("SELECT * FROM team_profiles WHERE match_id=?", (mid,)))}
     for p in pls:
         p["review_shared"], p["card_shared"] = _shares(p)
-        prof = profiles.get(p["player_id"]) or {}
+        prof = (teams.get(p["team"]) if p.get("team") and not p.get("player_id") else profiles.get(p["player_id"])) or {}
         p["review"] = _json(prof.get("review") if p["review_shared"] else p.get("review"))
         p["player_card"] = _json(prof.get("player_card") if p["card_shared"] else p.get("player_card"))
         ph = _player_photo(p["player_id"]) if p["card_shared"] else _photo(p["id"])
@@ -716,9 +795,9 @@ def create_playlist(mid: int, body: dict = Body(...)):
     with db.conn() as c:
         _match(c, mid)
         sort = c.execute("SELECT COALESCE(MAX(sort), 0) + 1 FROM playlists WHERE match_id=?", (mid,)).fetchone()[0]
-        pid = c.execute("INSERT INTO playlists(match_id, name, review, notes, sort, player_id) VALUES (?,?,?,?,?,?)",
+        pid = c.execute("INSERT INTO playlists(match_id, name, review, notes, sort, player_id, team) VALUES (?,?,?,?,?,?,?)",
                         (mid, body.get("name") or "Playlist", _review_json(body.get("review")),
-                         str(body.get("notes") or ""), sort, _player_id(c, mid, body.get("player_id")))).lastrowid
+                         str(body.get("notes") or ""), sort, *_owner(c, mid, body))).lastrowid
         _save_items(c, pid, body.get("items") or [])
         return next(p for p in _playlists(c, mid) if p["id"] == pid)
 
@@ -729,15 +808,17 @@ def update_playlist(pid: int, body: dict = Body(...)):
         p = db.one(c.execute("SELECT * FROM playlists WHERE id=?", (pid,)))
         if not p:
             raise HTTPException(404, "Playlist not found")
-        if "player_id" in body:
-            c.execute("UPDATE playlists SET player_id=? WHERE id=?", (_player_id(c, p["match_id"], body["player_id"]), pid))
+        if "player_id" in body or "team" in body:
+            c.execute("UPDATE playlists SET player_id=?, team=? WHERE id=?", (*_owner(c, p["match_id"], body, p), pid))
             p = db.one(c.execute("SELECT * FROM playlists WHERE id=?", (pid,)))
         # A player's playlist without its own review / card edits the one all the player's playlists share.
         review_shared, card_shared = _shares(p)
         if "name" in body:
             c.execute("UPDATE playlists SET name=? WHERE id=?", (body["name"], pid))
         if "review" in body:
-            if review_shared:
+            if review_shared and not p.get("player_id"):
+                _set_team_review(c, p, _review_json(body["review"]))
+            elif review_shared:
                 _set_profile(c, p["player_id"], "review", _review_json(body["review"]))
             else:
                 c.execute("UPDATE playlists SET review=? WHERE id=?", (_review_json(body["review"]), pid))
@@ -1038,6 +1119,7 @@ def start_export(body: dict = Body(...)):
         raise HTTPException(400, "No clips selected")
     opts = {"captions": body.get("captions", True), "show_notes": body.get("show_notes", True),
             "drawings": body.get("drawings", True), "logo": body.get("logo", True),
+            "look": "custom" if body.get("look") == "custom" else "mfl",
             "music": str(body.get("music") or ""), "music_under": str(body.get("music_under") or ""),
             "notes": {int(k): str(v) for k, v in (body.get("notes") or {}).items()},
             "better": {int(k): str(v) for k, v in (body.get("better") or {}).items()},
@@ -1096,6 +1178,62 @@ def delete_export(body: dict = Body(...)):
 @app.get("/api/exports/chapters")
 def export_chapters(name: str):
     return {"text": export.chapters_for(_export_file(name))}
+
+
+# ---------------- heatmap animation (/heatmap page) ----------------
+@app.post("/api/heatmap/renders")
+def heatmap_render(body: dict = Body(...)):
+    """Start a clip: the page then uploads its frames and asks for the encode."""
+    return {**heatmap.new_render(body), "folder": str(heatmap.out_dir())}
+
+
+@app.post("/api/heatmap/renders/{rid}/frames")
+async def heatmap_frames(rid: str, request: Request, sizes: str, start: int = 0, set: str = "a"):
+    """A chunk of transparent PNG frames back to back, split by `sizes`, numbered from `start`."""
+    data = await request.body()
+    try:
+        lens = [int(n) for n in sizes.split(",")]
+    except ValueError:
+        raise HTTPException(400, "Bad frame sizes")
+    try:
+        heatmap.save_frames(rid, set, start, data, lens)
+    except KeyError as e:
+        raise HTTPException(404, str(e.args[0]))
+    return {"ok": True}
+
+
+@app.post("/api/heatmap/renders/{rid}/encode")
+def heatmap_encode(rid: str):
+    try:
+        return heatmap.start_encode(rid)
+    except KeyError as e:
+        raise HTTPException(404, str(e.args[0]))
+
+
+@app.post("/api/heatmap/reveal")
+def heatmap_reveal(body: dict = Body(default={})):
+    """Open exports/heatmaps (or select a file in it)."""
+    folder = heatmap.out_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    name = Path(str(body.get("name") or "")).name
+    target = folder / name if name and (folder / name).is_file() else folder
+    export.open_in_explorer(target)
+    return {"ok": True}
+
+
+@app.get("/api/heatmap/presets")
+def heatmap_presets():
+    return heatmap.list_presets()
+
+
+@app.put("/api/heatmap/presets/{name}")
+def heatmap_save_preset(name: str, body: dict = Body(...)):
+    return heatmap.save_preset(name, body)
+
+
+@app.delete("/api/heatmap/presets/{name}")
+def heatmap_delete_preset(name: str):
+    return heatmap.delete_preset(name)
 
 
 @app.post("/api/jobs/{jid}/priority")

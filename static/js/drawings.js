@@ -1,8 +1,11 @@
 // Drawings panel: every saved telestration with a preview, the clip(s) it will appear in, and actions.
-import { S, on, emit, template, codeColor, teamName, teamColor, teamShort, playerLabel, isUnsyncedLive, clockAt, halfAt, drawingFor } from './state.js';
+import { S, on, emit, codeColor, teamName, teamColor, teamShort, playerLabel, playerById, playerName, isUnsyncedLive, clockAt, halfAt, drawingFor,
+  ownerOf, ownerFields, ownerName, tagOwner } from './state.js';
 import { api } from './api.js';
 import { renderShapes, deleteDrawing, deleteDrawings, restoreDrawings, setHold, isLiveShape } from './telestration.js';
-import { createTag, select } from './tags.js';
+import { select } from './tags.js';
+import { createPlaylist, mergeClips } from './playlists.js';
+import { keyMomentOf, makeKeyMoment } from './keymoments.js';
 import { $, esc, fmtTime, fmtClock, confirmBox, dialog, errToast, toast } from './ui.js';
 
 const el = $('#panel-drawings');
@@ -12,17 +15,36 @@ let bin = [];               // this match's "Recently deleted" drawings, newest 
 
 /** Clips (finished, on the video timeline) that contain the drawing's moment. */
 const clipsOver = (d) => S.tags.filter((t) => !isUnsyncedLive(t) && t.end != null && t.start <= d.t && d.t < t.end);
-/** The ones it shows on — exactly what exports use: any of them if it's shared, else its player's. */
+/** The ones it shows on — exactly what exports use: any of them if it's shared, else its player's or team's. */
 const clipsFor = (d) => clipsOver(d).filter((t) => drawingFor(d, t));
 
-/** Whose drawing it is: Shared, or one of the match's players. */
+/** Whose drawing it is: Shared, one of the teams (its team moments), or one of the match's players. */
 function ownerSelect(d) {
+  const mine = ownerOf(d);
+  const o = (v, label) => `<option value="${v}" ${v === mine ? 'selected' : ''}>${label}</option>`;
   const team = (k) => {
     const ps = (S.match?.players || []).filter((p) => p.team === k);
-    return ps.length ? `<optgroup label="${esc(teamName(k))}">${ps.map((p) => `<option value="${p.id}" ${p.id === d.player_id ? 'selected' : ''}>${esc(playerLabel(p))}</option>`).join('')}</optgroup>` : '';
+    return `<optgroup label="${esc(teamName(k))}">${o(`t${k}`, `${esc(teamName(k))} · team`)}${ps.map((p) => o(`p${p.id}`, esc(playerLabel(p)))).join('')}</optgroup>`;
   };
-  return `<label class="inline small" title="A player's drawing only shows on that player's clips; a shared one on every clip over it">For
-    <select data-owner style="max-width:150px;padding:2px 4px"><option value="">Shared · every player</option>${team('A')}${team('B')}</select></label>`;
+  return `<label class="inline small" title="A player's drawing only shows on that player's clips, a team's only on its team moments; a shared one on every clip over it">For
+    <select data-owner style="max-width:150px;padding:2px 4px"><option value="">Shared · everyone</option>${team('A')}${team('B')}</select></label>`;
+}
+
+/** Playlists that already hold one of the clips this drawing shows on. */
+const playlistsWith = (d) => {
+  const ids = new Set(clipsFor(d).map((t) => t.id));
+  return S.playlists.filter((pl) => pl.items.some((it) => ids.has(it.tag_id)));
+};
+
+/** "+ Add to playlist…": the drawing's player's (or team's) playlists first, then the rest. */
+function playlistSelect(d) {
+  const mine = S.playlists.filter((pl) => ownerOf(d) && ownerOf(pl) === ownerOf(d));
+  const rest = S.playlists.filter((pl) => !mine.includes(pl));
+  const opts = (list) => list.map((pl) => `<option value="${pl.id}">${esc(pl.name)}</option>`).join('');
+  return `<select data-pl class="small" style="max-width:170px;padding:2px 4px" title="Put this drawing's clip in a playlist (a Key moment clip is made around the drawing if it has none)">
+    <option value="">+ Add to playlist…</option>
+    ${mine.length && rest.length ? `<optgroup label="${esc(ownerName(ownerOf(d)))}">${opts(mine)}</optgroup><optgroup label="Other playlists">${opts(rest)}</optgroup>` : opts(S.playlists)}
+    <option value="new">New playlist…</option></select>`;
 }
 
 function version(d) {
@@ -40,7 +62,7 @@ const PICKS = [
   ['h1', '1st half', (d) => halfAt(d.t) === 1],
   ['h2', '2nd half', (d) => halfAt(d.t) === 2],
   ['live', 'Live', isLive],
-  ['shared', 'Shared', (d) => d.player_id == null],
+  ['shared', 'Shared', (d) => !ownerOf(d)],
 ];
 
 function render() {
@@ -90,7 +112,18 @@ function render() {
           <div class="chips">${clips.length
             ? clips.slice(0, 3).map((t) => `<button class="chip" data-tag="${t.id}" title="Select this clip"><span class="sw" style="background:${esc(codeColor(t.code))};margin:0"></span>${esc(t.code)}${t.team ? ` <span style="color:${esc(teamColor(t.team))}">${esc(teamShort(t.team))}</span>` : ''}</button>`).join('') + (clips.length > 3 ? `<span class="muted small">+${clips.length - 3}</span>` : '')
             : clipsOver(d).length ? '<span class="warn-text small">Only over other players’ clips: not exported</span>'
-            : `<span class="warn-text small">Not in any clip</span><button class="small" data-act="clip">+ Clip here</button>`}</div>
+            : '<span class="warn-text small">Not in any clip (won’t be exported)</span>'}</div>
+          ${(() => {
+            const km = keyMomentOf(d);
+            return `<div class="row">${km
+              ? `<button class="small key-tag" data-act="moment" title="Show it in Moments">★ Key moment</button>${km.note ? `<span class="small" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(km.note)}">${esc(km.note)}</span>` : ''}`
+              : `<button class="small" data-act="key" title="Make a Key moment clip around this drawing: it shows in Moments and can go in a playlist">★ Make Key moment</button>`}</div>`;
+          })()}
+          ${(() => {
+            const inPl = playlistsWith(d);
+            return `<div class="row">${playlistSelect(d)}${inPl.length
+              ? `<span class="muted small" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(inPl.map((pl) => pl.name).join(', '))}">In: ${esc(inPl.map((pl) => pl.name).join(', '))}</span>` : ''}</div>`;
+          })()}
           <div class="row">
             <button class="small" data-act="view">View</button>
             <button class="small" data-act="edit">Edit</button>
@@ -264,11 +297,20 @@ el.addEventListener('click', async (e) => {
     if (act === 'view') emit('goto-drawing', { d });
     else if (act === 'edit') emit('goto-drawing', { d, edit: true });
     else if (act === 'del') { if (await confirmBox(`Delete the drawing at ${fmtTime(d.t)}?`)) await deleteDrawing(d); }
-    else if (act === 'clip') await clipAround(d);
+    else if (act === 'key') keyMomentDialog(d);
+    else if (act === 'moment') emit('show-moment', { id: keyMomentOf(d)?.id });
   } catch (err) { errToast(err); }
 });
 
 el.addEventListener('change', (e) => {
+  if (e.target.matches('[data-pl]')) {
+    const d = S.drawings.find((x) => x.id === +e.target.closest('.dcard').dataset.id);
+    const v = e.target.value;
+    e.target.value = '';
+    e.target.blur();
+    if (v) addDrawingToPlaylist(d, v).catch(errToast);
+    return;
+  }
   if (e.target.matches('[data-tick]')) {
     const id = +e.target.closest('.dcard').dataset.id;
     if (e.target.checked) picked.add(id); else picked.delete(id);
@@ -278,7 +320,7 @@ el.addEventListener('change', (e) => {
   if (e.target.matches('[data-owner]')) {
     const d = S.drawings.find((x) => x.id === +e.target.closest('.dcard').dataset.id);
     e.target.blur();
-    api.put(`/api/drawings/${d.id}`, { player_id: +e.target.value || null })
+    api.put(`/api/drawings/${d.id}`, ownerFields(e.target.value))
       .then((n) => { Object.assign(d, n); emit('drawings'); }).catch(errToast);
     return;
   }
@@ -288,14 +330,47 @@ el.addEventListener('change', (e) => {
   setHold(d, v).catch(errToast);
 });
 
-/** Make a neutral clip around a drawing so it gets exported (uses "Key moment" when the template has it). */
-async function clipAround(d) {
-  const btn = template().buttons.find((b) => b.code === 'Key moment')
-    || template().buttons.find((b) => b.team_scope === 'none' && b.kind === 'instant')
-    || { code: 'Drawing', lead: 4, lag: 4 };
-  const tag = await createTag({ code: btn.code, team: null, start: Math.max(0, d.t - (+btn.lead || 4)), end: (d.end_t ?? d.t) + Math.max(1, +btn.lag || 4) });
-  select(tag.id);
-  toast(`Created “${btn.code}” clip around the drawing`);
+/** ★ Make Key moment: a clip around the drawing for its player or team, listed in the Moments panel. */
+async function keyMomentDialog(d) {
+  const who = ownerName(ownerOf(d));
+  dialog({
+    title: `Key moment at ${fmtTime(d.t)}${who ? ` · ${who}` : ''}`, okLabel: '★ Make Key moment',
+    body: `<div class="form-grid"><label class="full">What happens <span class="muted small">(optional · shown in Moments and as the clip's note)</span>
+      <input name="note" placeholder="e.g. Good press, wins the ball back"></label></div>`,
+    onOpen: (dlg) => dlg.querySelector('[name=note]').focus(),
+    onSubmit: async (form) => {
+      const { tag } = await makeKeyMoment(d, form.note.value);
+      select(tag.id);
+      toast(`Key moment made${who ? ` for ${who}` : ''}: it's in Moments and ready for a playlist`);
+    },
+  });
+}
+
+/** The clip a drawing goes into a playlist with: its Key moment, else one it already shows on (its own player's
+ *  or team's first, then the shortest). */
+function clipOf(d) {
+  const own = (t) => !!ownerOf(d) && tagOwner(t) === ownerOf(d);
+  const have = clipsFor(d).sort((a, b) => own(b) - own(a) || (a.end - a.start) - (b.end - b.start));
+  return keyMomentOf(d) || have[0] || null;
+}
+
+/** Put drawing `d`'s clip in playlist `v` (an id, or 'new'), making the clip first if it has none. */
+async function addDrawingToPlaylist(d, v) {
+  let pl = S.playlists.find((p) => p.id === +v);
+  if (v === 'new') {
+    const k = ownerOf(d);
+    const name = prompt('New playlist name', k[0] === 't' ? `${teamName(k[1])}, Team review` : k ? `${ownerName(k)} moments` : `Playlist ${S.playlists.length + 1}`);
+    if (!name?.trim()) return;
+    pl = await createPlaylist(name.trim(), [], k ? ownerFields(k) : {}, { open: false });
+  }
+  if (!pl) return;
+  let t = clipOf(d);
+  const made = !t;
+  if (made) t = (await makeKeyMoment(d)).tag;
+  if (pl.items.some((it) => it.tag_id === t.id)) { toast(`Already in “${pl.name}”`); return; }
+  await mergeClips(pl, [{ tag_id: t.id }]);
+  toast(made ? `Made a “${t.code}” clip around the drawing and added it to “${pl.name}”`
+             : `Added its “${t.code}” clip to “${pl.name}”`);
 }
 
 let dirty = true;
@@ -304,7 +379,7 @@ function maybeRender() {
   if (el.classList.contains('active') && S.view === 'tag' && !el.contains(document.activeElement)) { dirty = false; render(); }
   else dirty = true;
 }
-['drawings', 'tags', 'match'].forEach((ev) => on(ev, maybeRender));
+['drawings', 'tags', 'match', 'playlists'].forEach((ev) => on(ev, maybeRender));
 on('match', () => {
   if (S.match?.id === pickedMatch) return;
   pickedMatch = S.match?.id ?? null;

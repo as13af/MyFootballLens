@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS tags(
   player_id INTEGER REFERENCES players(id) ON DELETE SET NULL,
   x REAL, y REAL, x2 REAL, y2 REAL, note TEXT DEFAULT '',
   source TEXT DEFAULT 'video', live_half INTEGER, synced INTEGER DEFAULT 1, created REAL,
-  moment REAL);  -- video time a pasted timestamp points at (Moments); the clip is built around it
+  moment REAL,   -- video time a pasted timestamp points at (Moments); the clip is built around it
+  for_team INTEGER DEFAULT 0);  -- 1 = a team moment: it belongs to its team, not to a player
 CREATE INDEX IF NOT EXISTS idx_tags_match ON tags(match_id, start);
 CREATE TABLE IF NOT EXISTS tag_labels(
   tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
@@ -59,7 +60,12 @@ CREATE TABLE IF NOT EXISTS playlists(
   notes TEXT DEFAULT '',     -- the analyst's own note on the playlist's purpose; shown in the app only
   sort INTEGER DEFAULT 0,    -- order in the playlist list
   player_card TEXT DEFAULT '',   -- JSON {source, stats, flip}: imported match stats for the closing player card
-  player_id INTEGER REFERENCES players(id) ON DELETE SET NULL);  -- whose playlist it is; NULL = nobody's
+  player_id INTEGER REFERENCES players(id) ON DELETE SET NULL,  -- whose playlist it is; NULL = nobody's
+  team TEXT);                -- or the team it is for ('A' / 'B'): a team review; never both
+CREATE TABLE IF NOT EXISTS team_profiles(     -- what a team's playlists share: the review
+  match_id INTEGER NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+  team TEXT NOT NULL, review TEXT DEFAULT '',
+  PRIMARY KEY (match_id, team));
 CREATE TABLE IF NOT EXISTS player_profiles(   -- what a player's playlists share: review and player card
   player_id INTEGER PRIMARY KEY REFERENCES players(id) ON DELETE CASCADE,
   review TEXT DEFAULT '', player_card TEXT DEFAULT '');
@@ -80,7 +86,8 @@ CREATE TABLE IF NOT EXISTS drawings(
   reveal INTEGER DEFAULT 0,   -- 1 = playback waits and shows the shapes step by step
   end_t REAL,                 -- NULL = freeze-frame; else a live drawing over the playing video from t to end_t
   deleted_at REAL,            -- set = in the "Recently deleted" bin (epoch seconds); hidden from the app and exports
-  player_id INTEGER REFERENCES players(id) ON DELETE SET NULL);  -- NULL = shared: shows on every clip over its time
+  player_id INTEGER REFERENCES players(id) ON DELETE SET NULL,  -- a player's drawing: only on their clips
+  team TEXT);                 -- a team's drawing ('A' / 'B'): only on its team moments; neither = shared
 
 -- Reserved for the future computer-vision plugin (app/plugins). Unused in v1.
 CREATE TABLE IF NOT EXISTS tracks(
@@ -147,8 +154,11 @@ def init():
         c.execute("PRAGMA journal_mode = WAL")
         c.executescript(SCHEMA)
         # Columns added after v1: older databases get them here (the backup above runs first).
-        if "moment" not in {r[1] for r in c.execute("PRAGMA table_info(tags)")}:
+        have = {r[1] for r in c.execute("PRAGMA table_info(tags)")}
+        if "moment" not in have:
             c.execute("ALTER TABLE tags ADD COLUMN moment REAL")
+        if "for_team" not in have:
+            c.execute("ALTER TABLE tags ADD COLUMN for_team INTEGER DEFAULT 0")
         if "reveal" not in {r[1] for r in c.execute("PRAGMA table_info(drawings)")}:
             c.execute("ALTER TABLE drawings ADD COLUMN reveal INTEGER DEFAULT 0")
         if "end_t" not in {r[1] for r in c.execute("PRAGMA table_info(drawings)")}:
@@ -157,6 +167,8 @@ def init():
             c.execute("ALTER TABLE drawings ADD COLUMN deleted_at REAL")
         if "player_id" not in {r[1] for r in c.execute("PRAGMA table_info(drawings)")}:
             c.execute("ALTER TABLE drawings ADD COLUMN player_id INTEGER REFERENCES players(id) ON DELETE SET NULL")
+        if "team" not in {r[1] for r in c.execute("PRAGMA table_info(drawings)")}:
+            c.execute("ALTER TABLE drawings ADD COLUMN team TEXT")
         have = {r[1] for r in c.execute("PRAGMA table_info(matches)")}
         for col, typ in (("stage", "TEXT DEFAULT ''"), ("score_a", "INTEGER"), ("score_b", "INTEGER")):
             if col not in have:
@@ -173,6 +185,8 @@ def init():
                            SELECT MIN(t.player_id) FROM playlist_items i JOIN tags t ON t.id=i.tag_id WHERE i.playlist_id=playlists.id)
                          WHERE (SELECT COUNT(DISTINCT COALESCE(t.player_id, 0)) FROM playlist_items i JOIN tags t ON t.id=i.tag_id
                                 WHERE i.playlist_id=playlists.id) = 1""")
+        if "team" not in {r[1] for r in c.execute("PRAGMA table_info(playlists)")}:
+            c.execute("ALTER TABLE playlists ADD COLUMN team TEXT")
         have = {r[1] for r in c.execute("PRAGMA table_info(playlist_items)")}
         for col in ("verdict", "theme", "better"):
             if col not in have:

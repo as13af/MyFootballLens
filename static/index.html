@@ -31,6 +31,7 @@
   </nav>
   <div class="spacer"></div>
   <div id="jobsIndicator"></div>
+  <button id="btnHeatmap" class="ghost" title="Animated heatmap clips from a Lens Data match JSON (opens in a new tab)">Heatmap ↗</button>
   <button id="btnReport" class="ghost">Report</button>
   <div class="menu">
     <button class="ghost">Data ▾</button>
@@ -75,6 +76,7 @@
               <button data-style="italic" title="Italic"><i>I</i></button>
             </div>
           </div>
+          <div class="row" id="tpFontRow" hidden><span class="lbl">Font</span><select id="tpFontSel" title="Font of this text box (fonts from the fonts folder)"></select></div>
           <div class="row"><span class="lbl">Background</span>
             <div class="seg" id="tpBg">
               <button data-bg="dark">Dark</button><button data-bg="light">Light</button><button data-bg="color">Colour</button><button data-bg="none">None</button>
@@ -119,6 +121,8 @@
         <button id="drawPreview" class="ghost" title="Replay the freeze, then let Live shapes carry on over the playing video (Space)">▶ Preview</button>
         <label class="inline" title="Freeze-frame length in playback and exports">Hold <input id="drawHold" type="number" min="0.5" max="30" step="0.5" value="3">s</label>
         <span class="spacer"></span>
+        <label class="inline" id="drawKeyWrap"><input type="checkbox" id="drawKey"> ★ Key moment</label>
+        <input id="drawKeyNote" placeholder="What happens (optional)" maxlength="200" hidden>
         <button id="drawUndo" class="ghost" title="Ctrl+Z">Undo</button>
         <button id="drawClear" class="ghost" title="Empty this sketch (saved drawings are untouched until you save)">Clear canvas</button>
         <button id="drawDelete" class="ghost danger" hidden>Delete</button>

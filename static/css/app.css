@@ -620,3 +620,7 @@ dialog::backdrop { background: #0b1020a6; }
 .pop-menu button { display: block; width: 100%; text-align: left; background: transparent; border: 0; padding: 6px 10px; }
 .pop-menu button:hover:not([disabled]), .pop-menu button:focus-visible { background: var(--hover-bg); }
 .pop-menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+
+/* drawings: a drawing that is a Key moment */
+.key-tag { border-color: var(--accent); color: var(--accent); font-weight: 700; }
+#drawKeyNote { width: 190px; }

@@ -1,7 +1,8 @@
 // Player card: the closing card of a playlist export. A full-body photo, up to six chosen stats with the player's
-// rank in his team, and his heatmap, built from a match JSON of the scouting program (stats, `contribution` team
+// rank in his team, and his heatmap, built from a match JSON from Lens Data (stats, `contribution` team
 // ranks and `heatmap_points`). It animates in for BUILD seconds, then holds; export plays the frames and holds the last.
-import { W, H, C, HEAD, BODY, canvas, text, fitSize, heading, matchText, fontsReady } from './cards.js';
+import { W, H, C, HEAD, BODY, LABEL, LOOK, canvas, text, fitSize, heading, matchText, fontsReady, caps, drawLogo } from './cards.js';
+import { SCOUT, colorize, densityGrid } from './heatfield.js';
 
 export const MAX_STATS = 6;
 export const BUILD = 1.6;   // seconds of build-in
@@ -9,10 +10,10 @@ export const FPS = 25;
 
 const X0 = 820, R = W - 100;   // right-hand column: header, stat rows, heatmap
 const MEDAL = ['#E8C15A', '#C9D1DC', '#CD8B5A'];   // gold, silver, bronze
-const SCOUT = ['#0d0221', '#1b1464', '#7b2d8b', '#f77f00', '#fcbf49', '#ffffff'];   // heatmap.py colours
+const MONO_MEDAL = ['#FFFFFF', '#BFBFBF', '#8C8C8C'];   // the Custom look's white, light and mid grey
 const POSITIONS = { G: 'Goalkeeper', D: 'Defender', M: 'Midfielder', F: 'Forward' };
 
-/** Clean labels (and units) for the scouting program's stat keys; anything else keeps the file's label. */
+/** Clean labels (and units) for Lens Data's stat keys; anything else keeps the file's label. */
 const LABELS = {
   minutesPlayed: ['Minutes played', "'"], rating: ['Rating'], goals: ['Goals'], goalAssist: ['Assists'],
   expectedGoals: ['Expected goals (xG)'], expectedAssists: ['Expected assists (xA)'], totalShots: ['Shots'],
@@ -35,12 +36,12 @@ const LABELS = {
 export const statLabel = (src, key) => LABELS[key]?.[0] || src.stats[key]?.label || key;
 const unit = (key) => LABELS[key]?.[1] || '';
 
-/** The parts of a scouting-program match JSON the card uses. Throws when it isn't one. */
+/** The parts of a Lens Data match JSON the card uses. Throws when it isn't one. */
 export function normalize(j) {
   if (!j || typeof j !== 'object' || !j.player || !j.stats || typeof j.stats !== 'object') {
-    throw new Error('This file has no player or stats — pick the match JSON from the scouting program');
+    throw new Error('This file has no player or stats — pick the match JSON from Lens Data');
   }
-  if (!j.contribution?.stats) throw new Error('This file has no team ranking ("contribution") — re-export it from the scouting program');
+  if (!j.contribution?.stats) throw new Error('This file has no team ranking ("contribution") — re-export it from Lens Data');
   const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
   const stats = {}, rank = {};
   for (const [k, s] of Object.entries(j.stats)) {
@@ -138,7 +139,8 @@ function drawPhoto(ctx, img, number, t) {
   ctx.globalAlpha = p;
   // A soft glow behind the player.
   const glow = ctx.createRadialGradient(420, 600, 40, 420, 600, 520);
-  glow.addColorStop(0, 'rgba(128,154,208,.35)'); glow.addColorStop(1, 'rgba(128,154,208,0)');
+  const a = LOOK === 'custom' ? 0.14 : 0.35;
+  glow.addColorStop(0, `rgba(${C.glow},${a})`); glow.addColorStop(1, `rgba(${C.glow},0)`);
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, W, H);
   if (img) {
@@ -155,47 +157,12 @@ function drawPhoto(ctx, img, number, t) {
 // ---------- heatmap ----------
 const heatCache = new Map();
 
-/** 100×100 smoothed density as an image in the scout colours: a port of heatmap.py (gaussian_filter σ=4,
- *  reflect edges; cells under 5% of the peak left empty). Row 0 is the top (y = 100). */
+/** 100×100 smoothed density as an image in the scout colours: heatmap.py's grid (gaussian_filter σ=4, reflect
+ *  edges) with the card's hard cut: cells under 5% of the peak left empty. Row 0 is the top (y = 100). */
 function heatImage(points, flip) {
   const key = `${flip}|${JSON.stringify(points)}`;
   if (heatCache.has(key)) return heatCache.get(key);
-  const N = 100, grid = new Float64Array(N * N);
-  for (const [x0, y0, n] of points) {
-    const x = Math.min(Math.trunc(flip ? 100 - x0 : x0), 99), y = Math.min(Math.trunc(y0), 99);
-    if (x >= 0 && y >= 0) grid[(99 - y) * N + x] += n;
-  }
-  const sigma = 4, rad = 16;
-  const k = Array.from({ length: 2 * rad + 1 }, (_, i) => Math.exp(-((i - rad) ** 2) / (2 * sigma * sigma)));
-  const ksum = k.reduce((a, b) => a + b, 0);
-  const refl = (i) => (i < 0 ? -i - 1 : i >= N ? 2 * N - i - 1 : i);
-  const blur = (src, horiz) => {
-    const out = new Float64Array(N * N);
-    for (let r = 0; r < N; r++) {
-      for (let c = 0; c < N; c++) {
-        let s = 0;
-        for (let i = -rad; i <= rad; i++) {
-          s += k[i + rad] * (horiz ? src[r * N + refl(c + i)] : src[refl(r + i) * N + c]);
-        }
-        out[r * N + c] = s / ksum;
-      }
-    }
-    return out;
-  };
-  const d = blur(blur(grid, true), false);
-  const max = d.reduce((a, b) => Math.max(a, b), 0);
-  const stops = SCOUT.map((h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16)));
-  const cv = Object.assign(document.createElement('canvas'), { width: N, height: N });
-  const ctx = cv.getContext('2d');
-  const im = ctx.createImageData(N, N);
-  for (let i = 0; i < N * N; i++) {
-    if (!max || d[i] < 0.05 * max) continue;
-    const f = (d[i] / max) * (stops.length - 1);
-    const a = Math.min(stops.length - 2, Math.floor(f)), u = f - a;
-    for (let ch = 0; ch < 3; ch++) im.data[i * 4 + ch] = Math.round(stops[a][ch] + (stops[a + 1][ch] - stops[a][ch]) * u);
-    im.data[i * 4 + 3] = 235;   // alpha 0.92
-  }
-  ctx.putImageData(im, 0, 0);
+  const cv = colorize(densityGrid(points, { sigma: 4, flip }), { cmap: SCOUT, hard: true, lo: 0.05, peak: 235 / 255 });
   heatCache.set(key, cv);
   return cv;
 }
@@ -203,7 +170,7 @@ function heatImage(points, flip) {
 /** Pitch (105:68) with the heatmap, at x, y, width w; heatmap.py's markings, in its 0–100 coordinates. */
 function drawHeatmap(ctx, points, flip, x, y, w) {
   const h = Math.round(w * 68 / 105), pad = 14;
-  ctx.fillStyle = SCOUT[0];
+  ctx.fillStyle = LOOK === 'custom' ? '#0A0A0A' : SCOUT[0];
   ctx.beginPath(); ctx.roundRect(x - pad, y - pad, w + 2 * pad, h + 2 * pad, 12); ctx.fill();
   ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
   if (points.length) ctx.drawImage(heatImage(points, flip), x, y, w, h);
@@ -255,11 +222,11 @@ function drawRow(ctx, row, y, t, start) {
   const rk = row.rank;
   if (rk) {
     // "#1 of 16": gold / silver / bronze for the top three, unless the value is 0 (a tie at nothing)
-    const medal = rk.rank <= 3 && row.value !== 0 ? MEDAL[rk.rank - 1] : null;
+    const medal = rk.rank <= 3 && row.value !== 0 ? (LOOK === 'custom' ? MONO_MEDAL : MEDAL)[rk.rank - 1] : null;
     const bx = X0 + 495 + dx, by = y - 31, bw = 140, bh = 42;
     ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 21);
     if (medal) { ctx.fillStyle = medal; ctx.fill(); } else { ctx.strokeStyle = C.line; ctx.lineWidth = 2; ctx.stroke(); }
-    text(ctx, `#${rk.rank} of ${rk.of}`, bx + bw / 2, y - 2, `700 24px ${BODY}`, medal ? '#1F2840' : C.text2, { align: 'center' });
+    text(ctx, `#${rk.rank} of ${rk.of}`, bx + bw / 2, y - 2, `700 24px ${BODY}`, medal ? C.ink : C.text2, { align: 'center' });
     // Bar: his value against twice the team average, so the average marker sits at the middle (or before it).
     if (rk.avg != null && rk.avg > 0 && row.value >= 0) {
       const x = X0 + 660 + dx, bw2 = 200, top = y - 17;
@@ -269,8 +236,10 @@ function drawRow(ctx, row, y, t, start) {
       ctx.fillStyle = medal || C.accent;
       const fw = bw2 * (row.value / scale) * p;
       if (fw > 0) { ctx.beginPath(); ctx.roundRect(x, top, Math.max(fw, 12), 12, 6); ctx.fill(); }
+      const ax = x + bw2 * (rk.avg / scale);
+      if (LOOK === 'custom') { ctx.fillStyle = '#000'; ctx.fillRect(ax - 3.5, top - 8, 7, 28); }   // shows on white bars too
       ctx.fillStyle = C.text;
-      ctx.fillRect(x + bw2 * (rk.avg / scale) - 1.5, top - 7, 3, 26);
+      ctx.fillRect(ax - 1.5, top - 7, 3, 26);
     }
     if (rk.pct != null && rk.pct >= 20 && rk.pct <= 100 && row.value > 0) {
       text(ctx, `${Math.round(rk.pct)}% of team`, R + dx, y - 4, `600 20px ${BODY}`, C.sand, { align: 'right' });
@@ -291,21 +260,23 @@ export function drawPlayerCard(ctx, pl, img, t = BUILD) {
   ctx.translate(0, 18 * (1 - hp));
   const hasRating = m.rating != null;
   const nameW = R - X0 - (hasRating ? 230 : 0);
-  text(ctx, 'PLAYER CARD', X0, 100, `600 26px ${BODY}`, C.sand, { spacing: 6 });
-  const fs = fitSize(ctx, m.name, 800, HEAD, 80, 44, nameW);
+  text(ctx, 'PLAYER CARD', X0, 100, `600 26px ${LABEL}`, C.sand, { spacing: 6 });
+  const name = caps(m.name);
+  const fs = fitSize(ctx, name, 800, HEAD, 80, 44, nameW);
   let y = 118 + fs;
-  text(ctx, m.name, X0, y, `800 ${fs}px ${HEAD}`, C.text);
+  text(ctx, name, X0, y, `800 ${fs}px ${HEAD}`, C.text);
   if (m.who) { y += 48; text(ctx, m.who, X0, y, `500 ${fitSize(ctx, m.who, 500, BODY, 32, 22, nameW)}px ${BODY}`, C.text2); }
   if (m.facts) { y += 40; text(ctx, m.facts, X0, y, `500 ${fitSize(ctx, m.facts, 500, BODY, 26, 18, R - X0)}px ${BODY}`, C.muted); }
   if (m.match) { y += 36; text(ctx, m.match, X0, y, `500 ${fitSize(ctx, m.match, 500, BODY, 22, 16, R - X0)}px ${BODY}`, C.muted); }
   if (hasRating) {
     const bw = 200, bh = 150, bx = R - bw, by = 70;
-    ctx.fillStyle = 'rgba(255,255,255,.07)';
+    const solid = LOOK === 'custom';   // a solid white badge with a black number
+    ctx.fillStyle = solid ? C.text : 'rgba(255,255,255,.07)';
     ctx.strokeStyle = C.accent; ctx.lineWidth = 3;
     ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 14); ctx.fill(); ctx.stroke();
     const rv = fmt(m.rating * hp, decimals(m.rating) || 1);
-    text(ctx, rv, bx + bw / 2, by + 92, `800 84px ${HEAD}`, C.text, { align: 'center' });
-    text(ctx, 'DATA RATING', bx + bw / 2, by + 128, `600 18px ${BODY}`, C.muted, { align: 'center', spacing: 3 });
+    text(ctx, rv, bx + bw / 2, by + 92, `800 84px ${HEAD}`, solid ? C.ink : C.text, { align: 'center' });
+    text(ctx, 'DATA RATING', bx + bw / 2, by + 128, `600 18px ${LABEL}`, solid ? '#5A5A5A' : C.muted, { align: 'center', spacing: 3 });
   }
   y += 26;
   ctx.fillStyle = C.line;
@@ -317,7 +288,7 @@ export function drawPlayerCard(ctx, pl, img, t = BUILD) {
   if (m.rows.length) {
     ctx.save();
     ctx.globalAlpha = step(t, 0.35, 0.4);
-    const lab = (s, x) => text(ctx, s, x, top, `600 17px ${BODY}`, C.muted, { spacing: 3 });
+    const lab = (s, x) => text(ctx, s, x, top, `600 17px ${LABEL}`, C.muted, { spacing: 3 });
     lab('STAT', X0); lab('TEAM RANK', X0 + 495); lab('VS TEAM AVG  ┃ = AVG', X0 + 660);
     ctx.restore();
   }
@@ -337,7 +308,7 @@ export function drawPlayerCard(ctx, pl, img, t = BUILD) {
   ctx.save();
   ctx.globalAlpha = qp;
   const cx = X0 + hw + 70;
-  text(ctx, 'HEATMAP', cx, hy + 30, `600 22px ${BODY}`, C.sand, { spacing: 4 });
+  text(ctx, 'HEATMAP', cx, hy + 30, `600 22px ${LABEL}`, C.sand, { spacing: 4 });
   text(ctx, 'Attacking  →', cx, hy + 74, `600 26px ${BODY}`, C.text2);
   const gw = Math.min(220, R - cx), g = ctx.createLinearGradient(cx, 0, cx + gw, 0);
   SCOUT.slice(1).forEach((c, i, a) => g.addColorStop(i / (a.length - 1), c));
@@ -345,6 +316,12 @@ export function drawPlayerCard(ctx, pl, img, t = BUILD) {
   ctx.beginPath(); ctx.roundRect(cx, hy + 104, gw, 12, 6); ctx.fill();
   text(ctx, 'Less', cx, hy + 146, `500 20px ${BODY}`, C.muted);
   text(ctx, 'More', cx + gw, hy + 146, `500 20px ${BODY}`, C.muted, { align: 'right' });
+  ctx.restore();
+
+  // Your logo, bottom-left over the photo's faded lower edge.
+  ctx.save();
+  ctx.globalAlpha = step(t, 0.6, 0.5);
+  drawLogo(ctx, 70, H - 56, 42, 'left');
   ctx.restore();
 }
 

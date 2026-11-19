@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Heatmap animation — MyFootballLens</title>
+<link rel="icon" type="image/png" href="/static/brand/favicon-64.png">
+<script>
+  (function () {
+    var t = null;
+    try { t = localStorage.getItem('mfl-theme'); } catch (e) {}
+    if (t !== 'light' && t !== 'dark') t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+    document.documentElement.dataset.theme = t;
+  })();
+</script>
+<link rel="preload" href="/static/fonts/Inter-var-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/static/css/app.css">
+<link rel="stylesheet" href="/static/css/heatmap.css">
+</head>
+<body class="hm">
+<header class="hm-top">
+  <div class="brand"><img class="logo" src="/static/brand/logo-256.png" alt="">Heatmap animation</div>
+  <span id="srcLine" class="muted"></span>
+  <div class="spacer"></div>
+  <a href="/" class="muted small">MyFootballLens ↗</a>
+</header>
+
+<div class="hm-main">
+  <aside class="hm-side">
+    <section class="hm-box">
+      <h3>Match file</h3>
+      <label class="hm-file"><input type="file" id="fileIn" accept=".json,application/json" hidden>
+        <span class="btn-like">Load match JSON…</span></label>
+      <p class="muted small">The player's match JSON from Lens Data (not the <i>_summary</i> file). You can also drop it on the preview.</p>
+      <div id="warn" class="hm-warn" hidden></div>
+    </section>
+
+    <details class="hm-box" open>
+      <summary><h3>Heat</h3></summary>
+      <div class="hm-row"><label>Spread (σ)</label><input type="range" data-k="sigma" min="2" max="10" step="0.5"><output></output></div>
+      <div class="hm-row"><label>Intensity</label><input type="range" data-k="gain" min="0.5" max="2" step="0.05"><output></output></div>
+      <div class="hm-row"><label>Faint cut-off</label><input type="range" data-k="cutoff" min="0" max="0.2" step="0.005"><output></output></div>
+      <div class="hm-row"><label>Opacity</label><input type="range" data-k="opacity" min="0.3" max="1" step="0.02"><output></output></div>
+      <div class="hm-row"><label>Colours</label><select data-k="cmap">
+        <option value="scout">Scout (heatmap.py)</option><option value="fire">Fire</option><option value="ice">Ice</option>
+        <option value="turf">Turf</option><option value="mono">Mono</option></select></div>
+    </details>
+
+    <details class="hm-box" open>
+      <summary><h3>Motion</h3></summary>
+      <div class="hm-row"><label>Length (s)</label><input type="range" data-k="duration" min="4" max="30" step="0.5"><output></output></div>
+      <div class="hm-row"><label>Frame rate</label><select data-k="fps" data-num>
+        <option value="25">25 fps</option><option value="30">30 fps</option><option value="50">50 fps</option><option value="60">60 fps</option></select></div>
+      <div class="hm-row"><label>End hold (s)</label><input type="range" data-k="hold" min="0" max="6" step="0.25"><output></output></div>
+      <div class="hm-row"><label>Glow on hold</label><input type="range" data-k="glow" min="0" max="1" step="0.05"><output></output></div>
+      <div class="hm-row"><label>Key moments</label><input type="range" data-k="keySlow" min="1" max="5" step="0.5"><output></output></div>
+      <div class="hm-row"><label>Heat easing</label><select data-k="easing">
+        <option value="ease">Eased</option><option value="snappy">Snappy</option><option value="linear">Linear</option></select></div>
+      <div class="hm-row"><label>Replay order</label><select data-k="order">
+        <option value="type">By type (passes → shots)</option><option value="sweep">Back → front</option></select></div>
+    </details>
+
+    <details class="hm-box" open>
+      <summary><h3>Layers</h3></summary>
+      <div class="hm-checks">
+        <label><input type="checkbox" data-k="layers.pass"> Passes</label>
+        <label><input type="checkbox" data-k="layers.carry"> Carries</label>
+        <label><input type="checkbox" data-k="layers.dribble"> Dribbles</label>
+        <label><input type="checkbox" data-k="layers.defensive"> Defensive</label>
+        <label><input type="checkbox" data-k="layers.shot"> Shots</label>
+        <label><input type="checkbox" data-k="layers.failed"> Failed actions</label>
+        <label><input type="checkbox" data-k="layers.captions"> Captions</label>
+        <label><input type="checkbox" data-k="layers.zones"> Zones %</label>
+        <label><input type="checkbox" data-k="layers.title"> Title</label>
+        <label><input type="checkbox" data-k="layers.stats"> Stat strip</label>
+        <label><input type="checkbox" data-k="layers.lines"> Pitch lines</label>
+      </div>
+    </details>
+
+    <details class="hm-box">
+      <summary><h3>Pitch &amp; colours</h3></summary>
+      <div class="hm-row"><label>Background</label><input type="color" data-k="bg"></div>
+      <div class="hm-row"><label>Lines</label><input type="color" data-k="line"></div>
+      <div class="hm-row"><label>Line opacity</label><input type="range" data-k="lineAlpha" min="0.2" max="1" step="0.05"><output></output></div>
+      <div class="hm-checks">
+        <label><input type="checkbox" data-k="flip"> Attack to the left</label>
+        <label><input type="checkbox" data-k="mirrorY"> Mirror top ↔ bottom</label>
+      </div>
+    </details>
+
+    <details class="hm-box">
+      <summary><h3>Presets</h3></summary>
+      <div class="hm-row"><select id="presetSel"><option value="">— choose a preset —</option></select>
+        <button id="presetDel" class="small ghost danger" title="Delete this preset">Delete</button></div>
+      <div class="hm-row"><input type="text" id="presetName" placeholder="Name, e.g. Reels dark" maxlength="60">
+        <button id="presetSave" class="small">Save</button></div>
+      <div class="hm-row"><button id="resetAll" class="small ghost">Reset to defaults</button></div>
+    </details>
+
+    <section class="hm-box hm-export">
+      <h3>Export</h3>
+      <div class="hm-checks" id="aspectChecks">
+        <label><input type="checkbox" data-arr="aspects" value="16x9"> 16:9 · 1920×1080</label>
+        <label><input type="checkbox" data-arr="aspects" value="9x16"> 9:16 · 1080×1920</label>
+        <label><input type="checkbox" data-arr="aspects" value="1x1"> 1:1 · 1080×1080</label>
+        <label><input type="checkbox" data-arr="aspects" value="4x5"> 4:5 · 1080×1350</label>
+      </div>
+      <div class="hm-checks">
+        <label title="H.264 MP4 with the pitch — plays and edits everywhere"><input type="checkbox" data-arr="variants" value="full"> MP4 (pitch + heat)</label>
+        <label title="Over chroma green — key it out in CapCut or Premiere. Made with and without pitch lines"><input type="checkbox" data-arr="variants" value="green"> Green-screen MP4</label>
+        <label title="ProRes 4444 with real transparency — Premiere Pro, Resolve, Final Cut. Made with and without pitch lines"><input type="checkbox" data-arr="variants" value="alpha"> Alpha MOV (ProRes 4444)</label>
+        <label title="ZIP of transparent PNG frames. Made with and without pitch lines"><input type="checkbox" data-arr="variants" value="png"> PNG sequence (ZIP)</label>
+      </div>
+      <div class="hm-row"><input type="text" id="clipName" placeholder="File name" maxlength="140"></div>
+      <div class="hm-row">
+        <button id="btnExport" class="primary">Export</button>
+        <button id="btnCancel" class="ghost" hidden>Cancel</button>
+        <div class="spacer"></div>
+        <button id="btnFolder" class="small ghost" title="Open data/exports/heatmaps">Open folder</button>
+      </div>
+      <progress id="exportBar" max="1" value="0" hidden></progress>
+      <div id="exportMsg" class="muted small"></div>
+    </section>
+  </aside>
+
+  <section class="hm-stage" id="stage">
+    <div class="hm-canvas-wrap"><canvas id="preview" width="1920" height="1080"></canvas>
+      <div id="dropHint" class="hm-drophint">Drop a match JSON here</div></div>
+    <div class="hm-transport">
+      <button id="btnPlay" class="icon" title="Play / pause (Space)">▶</button>
+      <input type="range" id="scrub" min="0" max="8" step="0.001" value="0">
+      <span id="clock" class="mono">0.00 / 8.00 s</span>
+      <div class="seg" id="aspectSeg">
+        <button data-a="16x9" class="active">16:9</button><button data-a="9x16">9:16</button>
+        <button data-a="1x1">1:1</button><button data-a="4x5">4:5</button>
+      </div>
+      <label class="inline small"><input type="checkbox" id="showLines" checked> lines</label>
+      <label class="inline small" title="Preview the overlay versions: transparent background shown as a checkerboard"><input type="checkbox" id="showAlpha"> transparent</label>
+    </div>
+  </section>
+</div>
+<div id="toasts"></div>
+<script type="module" src="/static/js/heatmap/page.js"></script>
+</body>
+</html>

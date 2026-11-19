@@ -77,7 +77,7 @@ export const reveal = (path) => api.post('/api/reveal', { path }).catch(() => {}
 async function copyFile(name) {
   try {
     await api.post('/api/exports/copy', { name });
-    toast('File copied — paste it into WhatsApp, monday.com or a folder (Ctrl+V)');
+    toast('File copied — paste it into WhatsApp, a chat or a folder (Ctrl+V)');
   } catch (e) { errToast(e); }
 }
 
@@ -153,7 +153,7 @@ export async function exportsDialog() {
     return `<tr><td><b>${n}</b><div class="muted small">${esc(what)}</div></td>
       <td class="xp-actions">
         <button type="button" class="small" data-act="show" data-n="${n}">Show</button>
-        <button type="button" class="small" data-act="copy" data-n="${n}" title="Copy the file, then paste it into WhatsApp, monday.com or a folder">Copy</button>
+        <button type="button" class="small" data-act="copy" data-n="${n}" title="Copy the file, then paste it into WhatsApp, a chat or a folder">Copy</button>
         ${f.ok ? `<button type="button" class="small" data-act="convert" data-n="${n}" title="Make a copy for another destination">Convert…</button>` : ''}
         ${f.has_chapters ? `<button type="button" class="small" data-act="chapters" data-n="${n}" title="Description with a chapter per clip, for YouTube">YouTube description</button>` : ''}
         <button type="button" class="small ghost danger" data-act="delete" data-n="${n}" title="Move to the Recycle Bin">Delete</button></td></tr>`;

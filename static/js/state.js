@@ -14,9 +14,9 @@ export const S = {
   filters: { team: '', code: '', player: '', text: '' },
   openToggles: new Map(), // "code|team" -> tag id (toggle tags with no end yet)
   playing: new Set(),   // clips under the playhead (highlight.js)
-  focusPlayer: null,    // player picked in the Moments panel: only their drawings (and shared ones) show; null = all
+  focus: null,          // owner picked in the Moments panel ('p<id>' / 't<A|B>'): only their drawings (and shared ones) show; null = all
   clipNow: null,        // tag id of the clip being played on its own or in a playlist (player.js)
-  momentNow: null,      // tag id of the moment last jumped to (moments.js): drawing there is for its player
+  momentNow: null,      // tag id of the moment last jumped to (moments.js): drawing there is for its player or team
 };
 
 const listeners = {};
@@ -40,21 +40,47 @@ export const playerLabel = (p) => (p ? `#${p.number || '?'} ${p.name || ''}`.tri
 /** "Luke Vickery", else "#7", for titles and file names. */
 export const playerName = (p) => (p ? (p.name || '').trim() || `#${p.number || '?'}` : '');
 
-/** Default export file name for a player's clips: "Luke Vickery - Persijap Jepara Vs Persib Bandung". */
-export function exportName(playerId, fallback) {
-  const p = playerById(playerId);
-  return p ? `${playerName(p)} - ${S.match?.title || ''}`.replace(/ - $/, '') : fallback;
+// ---------- owners ----------
+// Moments, drawings and playlists belong to a player ('p<id>'), to a team ('tA' / 'tB': a team review), or to
+// nobody (''; a drawing without an owner is shared).
+const isTeam = (k) => k === 'A' || k === 'B';
+/** Owner of a tag: its player, else its team when it is a team moment. */
+export const tagOwner = (t) => (t?.player_id != null ? `p${t.player_id}` : t?.for_team && isTeam(t.team) ? `t${t.team}` : '');
+/** Owner of a drawing or playlist: its player, else its team. */
+export const ownerOf = (x) => (x?.player_id != null ? `p${x.player_id}` : isTeam(x?.team) ? `t${x.team}` : '');
+/** {player_id, team} for an owner key, to send to the server. */
+export const ownerFields = (k) => (k?.[0] === 'p' ? { player_id: +k.slice(1), team: null }
+  : k?.[0] === 't' ? { player_id: null, team: k[1] } : { player_id: null, team: null });
+export const ownerPlayer = (k) => (k?.[0] === 'p' ? playerById(+k.slice(1)) : null);
+export const ownerTeam = (k) => (k?.[0] === 't' ? k[1] : ownerPlayer(k)?.team ?? null);
+/** "Luke Vickery", or "Persib Bandung (team)". */
+export const ownerName = (k) => (k?.[0] === 't' ? `${teamName(k[1])} (team)` : playerName(ownerPlayer(k)));
+/** The ways of the game a team review is sorted by: [key, short, long, card headline]. */
+export const THEMES = [['ip', 'IP', 'In possession', 'In possession'], ['oop', 'OOP', 'Out of possession', 'Out of possession'],
+  ['at', 'AT', 'Attacking transition (defence → attack)', 'Attacking transition'],
+  ['dt', 'DT', 'Defensive transition (attack → defence)', 'Defensive transition'],
+  ['sp', 'SP', 'Set piece', 'Set pieces']];
+
+/** Default export file name for an owner's clips (a player id or an owner key):
+ *  "Luke Vickery - Persijap Jepara Vs Persib Bandung", "Persib Bandung - Team review - Persijap Jepara Vs Persib Bandung". */
+export function exportName(owner, fallback) {
+  const k = typeof owner === 'number' ? `p${owner}` : owner;
+  const title = S.match?.title || '';
+  if (k?.[0] === 't') return [teamName(k[1]), 'Team review', title].filter(Boolean).join(' - ');
+  const p = ownerPlayer(k);
+  return p ? `${playerName(p)} - ${title}`.replace(/ - $/, '') : fallback;
 }
 
-// A drawing with a player_id belongs to that player; without one it is shared.
-/** Does drawing `d` show on clip `t`? A player's drawing only on that player's clips; a shared one on any clip. */
-export const drawingFor = (d, t) => d.player_id == null || d.player_id === t?.player_id;
+/** Does drawing `d` show on clip `t`? A player's drawing only on that player's clips, a team's only on its team
+ *  moments; a shared one on any clip. */
+export const drawingFor = (d, t) => { const k = ownerOf(d); return !k || k === tagOwner(t); };
 /** Drawings shown on the video right now: while a clip plays, the ones for that clip; otherwise the
- *  Moments panel's player's plus the shared ones (all of them when no player is picked). */
+ *  Moments panel's player's or team's plus the shared ones (all of them when nobody is picked). */
 export function drawingShown(d) {
   const t = tagById(S.clipNow);
   if (t) return drawingFor(d, t);
-  return S.focusPlayer == null || d.player_id == null || d.player_id === S.focusPlayer;
+  const k = ownerOf(d);
+  return S.focus == null || !k || k === S.focus;
 }
 
 export const isUnsyncedLive = (t) => t.source === 'live' && !t.synced;
